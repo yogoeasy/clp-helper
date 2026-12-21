@@ -5682,9 +5682,11 @@ site_cf_only() {
 # ------------------------------------------------------------------------------
 VARNISH_DB="/home/clp/htdocs/app/data/db.sq3"
 VARNISH_BACKUP_DIR=""
+VARNISH_BACKUP_BASE="/root/.clp/varnish-backup"
 
 varnish_py() {
-  python3 -I "${CLP_LIB_DIR}/varnish_fix.py" "$@"
+  # 測試用的路徑覆寫變數不可帶進 root 執行的 Python
+  env -u CLP_HOME_DIR -u CLP_NGINX_DIR python3 -I "${CLP_LIB_DIR}/varnish_fix.py" "$@"
 }
 
 # varnish_diagnose <domain>：設定 VD_* 變數；失敗回傳 1
@@ -5743,7 +5745,7 @@ varnish_print_header() {
 
 varnish_backup_init() {
   [[ -n "$VARNISH_BACKUP_DIR" ]] && return 0
-  VARNISH_BACKUP_DIR="/root/.clp/varnish-backup/$(date +%Y%m%d_%H%M%S)"
+  VARNISH_BACKUP_DIR="${VARNISH_BACKUP_BASE}/$(date +%Y%m%d_%H%M%S)"
   ( umask 077; mkdir -p "$VARNISH_BACKUP_DIR" ) || return 1
   log_info "$(_t "SITE_CF_ONLY_INFO_BACKUP" "$VARNISH_BACKUP_DIR")"
 }
@@ -5990,7 +5992,497 @@ varnish_batch_fix() {
   return 1
 }
 
+# ------------------------------------------------------------------------------
+# Varnish 開／關 (clp site <domain> -varnish=on|off，計畫 67)
+#   只改 ~/.varnish-cache/settings.json 的 enabled，以及 vhost 的兩處（前端 location / 的 proxy_pass、
+#   8080 區塊 PHP_VALUE 的 auto_prepend_file 一行）；不改 CloudPanel 資料庫，不整份重產 vhost。
+#   資料與判斷都在 lib/varnish_fix.py（inspect、set-vhost、set-enabled、restore-settings、probe-varnish）。
+# ------------------------------------------------------------------------------
+VI_FIELDS=(type varnish_db user vhost vhost_path disabled settings server server_ok listen controller front prepend
+  anchor_front anchor_insert anchor_remove tpl_varnish tpl_php_settings tpl_hardcoded server_names httpauth_path
+  woo woo_rules woo_missing)
+VI_ERROR=""
+VT_REASON=""
+VT_RESULT=""
+VT_BDIR=""
+VT_OUTER=""
+VT_DOMAIN=""
+VT_NEED_SETTINGS=0
+VT_NEED_VHOST=0
+VT_ITEMS=""
+VT_WARN_TEMPLATE=0
+VT_TMP=""
+
+# varnish_inspect <domain>：設定 VI_<欄位>；失敗（站不存在等）回傳 1，訊息在 VI_ERROR
+varnish_inspect() {
+  local domain="$1" out rc=0 line k v f
+  for f in "${VI_FIELDS[@]}"; do printf -v "VI_${f}" '%s' ""; done
+  VI_ERROR=""
+  out=$(varnish_py inspect "$VARNISH_DB" "$domain" 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    VI_ERROR="$out"
+    return 1
+  fi
+  while IFS= read -r line; do
+    k="${line%%=*}"
+    v="${line#*=}"
+    case " ${VI_FIELDS[*]} " in
+      *" ${k} "*) printf -v "VI_${k}" '%s' "$v" ;;
+    esac
+  done <<< "$out"
+  return 0
+}
+
+# varnish_toggle_check <on|off>：依 VI_* 做前置檢查（方案 2.3、2.10）；不通過時 VT_REASON 是原因，回傳 1
+varnish_toggle_check() {
+  local mode="$1"
+  VT_REASON=""
+  VT_WARN_TEMPLATE=0
+  if [[ "$VI_type" != "php" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_NOT_PHP")"; return 1; fi
+  if [[ "$VI_varnish_db" != "1" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_DB0")"; return 1; fi
+  case "$VI_vhost" in
+    ok) ;;
+    ambiguous) VT_REASON="$(_t "SITE_VARNISH_T_R_VHOST_AMBIGUOUS")"; return 1 ;;
+    symlink) VT_REASON="$(_t "SITE_VARNISH_T_R_VHOST_SYMLINK")"; return 1 ;;
+    unreadable) VT_REASON="$(_t "SITE_VARNISH_T_R_VHOST_UNREADABLE")"; return 1 ;;
+    *) VT_REASON="$(_t "SITE_VARNISH_T_R_VHOST_MISSING")"; return 1 ;;
+  esac
+  if [[ "$VI_anchor_front" != "1" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_LAYOUT")"; return 1; fi
+  if [[ "$mode" == "on" ]]; then
+    case "$VI_front" in off|on) ;; *) VT_REASON="$(_t "SITE_VARNISH_T_R_FRONT_OTHER")"; return 1 ;; esac
+  else
+    case "$VI_front" in off|on|varnish) ;; *) VT_REASON="$(_t "SITE_VARNISH_T_R_FRONT_OTHER")"; return 1 ;; esac
+  fi
+  case "$VI_prepend" in
+    none|controller) ;;
+    error) VT_REASON="$(_t "SITE_VARNISH_T_R_LAYOUT")"; return 1 ;;
+    *) VT_REASON="$(_t "SITE_VARNISH_T_R_PREPEND_OTHER")"; return 1 ;;
+  esac
+  if [[ "$mode" == "on" && "$VI_prepend" == "none" && "$VI_anchor_insert" != "1" ]]; then
+    VT_REASON="$(_t "SITE_VARNISH_T_R_ANCHOR_INSERT")"; return 1
+  fi
+  if [[ "$mode" == "off" && "$VI_prepend" == "controller" && "$VI_anchor_remove" != "1" ]]; then
+    VT_REASON="$(_t "SITE_VARNISH_T_R_ANCHOR_REMOVE")"; return 1
+  fi
+  case "$VI_settings" in
+    enabled|disabled) ;;
+    missing) VT_REASON="$(_t "SITE_VARNISH_T_R_SETTINGS_MISSING")"; return 1 ;;
+    invalid) VT_REASON="$(_t "SITE_VARNISH_T_R_SETTINGS_INVALID")"; return 1 ;;
+    *) VT_REASON="$(_t "SITE_VARNISH_T_R_SETTINGS_ERROR")"; return 1 ;;
+  esac
+  if [[ "$mode" == "on" ]]; then
+    if [[ "$VI_server_ok" != "1" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_SERVER")"; return 1; fi
+    if [[ "$VI_controller" != "ok" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_CONTROLLER")"; return 1; fi
+    if [[ "$VI_tpl_varnish" != "1" || "$VI_tpl_php_settings" != "1" || "$VI_tpl_hardcoded" != "0" ]]; then
+      VT_REASON="$(_t "SITE_VARNISH_T_R_TEMPLATE")"; return 1
+    fi
+    if [[ "$VI_listen" != "open" ]]; then VT_REASON="$(_t "SITE_VARNISH_T_R_VARNISH_DOWN" "$VI_server")"; return 1; fi
+  else
+    if [[ "$VI_tpl_varnish" != "1" || "$VI_tpl_php_settings" != "1" || "$VI_tpl_hardcoded" != "0" ]]; then
+      VT_WARN_TEMPLATE=1
+    fi
+  fi
+  return 0
+}
+
+# varnish_toggle_needs <on|off>：要改哪些地方（VT_NEED_SETTINGS／VT_NEED_VHOST）與顯示用清單（VT_ITEMS）
+varnish_toggle_needs() {
+  local mode="$1" items=""
+  VT_NEED_SETTINGS=0
+  VT_NEED_VHOST=0
+  if [[ "$mode" == "on" ]]; then
+    [[ "$VI_settings" == "disabled" ]] && VT_NEED_SETTINGS=1
+    if [[ "$VI_front" == "off" || "$VI_prepend" == "none" ]]; then VT_NEED_VHOST=1; fi
+  else
+    [[ "$VI_settings" == "enabled" ]] && VT_NEED_SETTINGS=1
+    if [[ "$VI_front" != "off" || "$VI_prepend" == "controller" ]]; then VT_NEED_VHOST=1; fi
+  fi
+  if [[ "$VT_NEED_SETTINGS" -eq 1 ]]; then items="$(_t "SITE_VARNISH_T_ITEM_SETTINGS" "$([[ "$mode" == "on" ]] && echo true || echo false)")"; fi
+  if [[ "$VT_NEED_VHOST" -eq 1 ]]; then
+    [[ -n "$items" ]] && items+=", "
+    items+="$(_t "SITE_VARNISH_T_ITEM_VHOST")"
+  fi
+  VT_ITEMS="$items"
+}
+
+# varnish_ban_site <domain> <名稱,名稱,...>：ban 這個站的快取；失敗只警告（Varnish 沒有在執行等）
+varnish_ban_site() {
+  local domain="$1" names="$2" h rc out
+  local -a hosts=()
+  if ! command -v varnishadm >/dev/null 2>&1; then
+    log_warn "$(_t "SITE_VARNISH_T_WARN_NO_VARNISHADM" "$domain")"
+    return 0
+  fi
+  IFS=',' read -ra hosts <<< "$names"
+  for h in ${hosts[@]+"${hosts[@]}"}; do
+    [[ "$h" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || continue
+    rc=0
+    out=$(varnishadm ban req.http.host == "$h" </dev/null 2>&1) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      local line msg=""
+      while IFS= read -r line; do
+        [[ "$line" =~ [^[:space:]] ]] && msg="$line"
+      done <<< "$out"
+      log_warn "$(_t "SITE_VARNISH_T_WARN_BAN_FAILED" "$domain" "$h" "$msg")"
+      return 0
+    fi
+  done
+  log_info "$(_t "SITE_VARNISH_T_INFO_BAN_OK" "$domain")"
+  return 0
+}
+
+# varnish_toggle_bdir <domain>：建立備份目錄（VT_BDIR）。批次時放在 VT_OUTER/<網域>，單站用 mktemp 避免同一秒互相覆蓋
+varnish_toggle_bdir() {
+  local domain="$1" base="$VARNISH_BACKUP_BASE"
+  if [[ -n "$VT_OUTER" ]]; then
+    VT_BDIR="${VT_OUTER}/${domain}"
+    ( umask 077; mkdir -p "$VT_BDIR" ) || return 1
+    return 0
+  fi
+  ( umask 077; mkdir -p "$base" ) || return 1
+  VT_BDIR=$(umask 077; mktemp -d "${base}/$(date +%Y%m%d_%H%M%S)-${domain}.XXXXXX") || return 1
+}
+
+varnish_toggle_on_signal() {
+  trap - INT TERM HUP
+  [[ -n "$VT_TMP" ]] && rm -f "$VT_TMP" "${VT_TMP}.err"
+  log_warn "$(_t "SITE_VARNISH_T_WARN_INTERRUPTED" "$VT_DOMAIN" "$VT_BDIR")"
+  if varnish_inspect "$VT_DOMAIN"; then
+    log_warn "$(_t "SITE_VARNISH_T_WARN_STATE" "$VI_settings" "$VI_front" "$VI_prepend")"
+  fi
+  exit 130
+}
+
+# varnish_toggle_edit_vhost <domain> <on|off>：改 vhost 兩處並以 atomic_replace 取代原檔；
+#   回傳 0＝已改、3＝不用改、1＝失敗（原檔未動，或已還原）。備份在 VT_BDIR/<網域>.conf
+varnish_toggle_edit_vhost() {
+  local domain="$1" mode="$2" vhost="$VI_vhost_path" tmp rc=0 err
+  [[ -f "${VT_BDIR}/${domain}.conf" ]] || cp -p "$vhost" "${VT_BDIR}/${domain}.conf" || return 1
+  tmp=$(mktemp "${VT_BDIR}/.vhost.XXXXXX") || return 1
+  VT_TMP="$tmp"
+  varnish_py set-vhost "$vhost" "$mode" "$VI_server" "/home/${VI_user}/.varnish-cache/controller.php" "$tmp" >/dev/null 2> "${tmp}.err" || rc=$?
+  if [[ "$rc" -eq 3 ]]; then
+    rm -f "$tmp" "${tmp}.err"; VT_TMP=""; return 3
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    err=$(cat "${tmp}.err" 2>/dev/null || true)
+    log_error "$(_t "SITE_VARNISH_T_ERR_VHOST_EDIT" "$domain" "$err")"
+    rm -f "$tmp" "${tmp}.err"; VT_TMP=""; return 1
+  fi
+  if ! atomic_replace "$tmp" "$vhost"; then
+    rm -f "$tmp" "${tmp}.err"; VT_TMP=""; return 1
+  fi
+  rm -f "$tmp" "${tmp}.err"
+  VT_TMP=""
+  return 0
+}
+
+# varnish_toggle_restore_vhost <domain>：從備份還原 vhost
+varnish_toggle_restore_vhost() {
+  atomic_replace "${VT_BDIR}/${1}.conf" "$VI_vhost_path"
+}
+
+# varnish_toggle_nginx_apply：nginx -t，再 reload（等舊 worker 結束）；網站停用中時不呼叫
+varnish_toggle_nginx_apply() {
+  if ! nginx -t >/dev/null 2>&1; then
+    log_error "$(_t "SITE_VARNISH_T_ERR_NGINX_TEST" "$1")"
+    return 1
+  fi
+  reload_nginx_wait
+}
+
+# varnish_toggle_woo_block <domain>：WooCommerce 站的排除規則檢查（只有開啟時）；有問題回傳 1 並設 VT_REASON
+varnish_toggle_woo_block() {
+  VT_REASON=""
+  [[ "$VI_woo" == "no" || -z "$VI_woo" || "$VI_woo" == "-" ]] && return 0
+  case "$VI_woo" in
+    yes)
+      case "$VI_woo_rules" in
+        ok) return 0 ;;
+        missing) VT_REASON="$(_t "SITE_VARNISH_T_R_WOO_MISSING" "$VI_woo_missing")" ;;
+        *) VT_REASON="$(_t "SITE_VARNISH_T_R_WOO_BADTYPE")" ;;
+      esac ;;
+    *) VT_REASON="$(_t "SITE_VARNISH_T_R_WOO_CHECK")" ;;
+  esac
+  return 1
+}
+
+# varnish_toggle_site <domain> <on|off> <dry_run 0|1> [force 0|1]
+#   VT_RESULT：done | nothing | dry-run | skipped | failed；回傳 0＝成功（含不用改、dry-run），1＝失敗或略過
+varnish_toggle_site() {
+  local domain="$1" mode="$2" dry_run="$3" force="${4:-0}" mu="ON"
+  [[ "$mode" == "off" ]] && mu="OFF"
+  VT_RESULT="failed"
+  VT_DOMAIN="$domain"
+  VT_BDIR=""
+  if ! varnish_inspect "$domain"; then
+    log_error "$VI_ERROR"
+    return 1
+  fi
+  if ! varnish_toggle_check "$mode"; then
+    log_error "$(_t "SITE_VARNISH_T_ERR_PRECHECK" "$domain" "$VT_REASON")"
+    VT_RESULT="skipped"
+    return 1
+  fi
+  varnish_toggle_needs "$mode"
+  if [[ "$mode" == "on" && ( "$VT_NEED_SETTINGS" -eq 1 || "$VT_NEED_VHOST" -eq 1 ) ]]; then
+    if ! varnish_toggle_woo_block; then
+      if [[ "$force" -eq 1 ]]; then
+        log_warn "$(_t "SITE_VARNISH_T_WARN_WOO_FORCED" "$domain" "$VT_REASON")"
+      else
+        log_error "$(_t "SITE_VARNISH_T_ERR_WOO" "$domain" "$VT_REASON")"
+        VT_RESULT="skipped"
+        return 1
+      fi
+    fi
+  fi
+  if [[ "$VT_NEED_SETTINGS" -eq 0 && "$VT_NEED_VHOST" -eq 0 ]]; then
+    log_info "$(_t "SITE_VARNISH_T_INFO_ALREADY_${mu}" "$domain")"
+    if [[ "$mode" == "on" ]] && ! varnish_toggle_woo_block; then
+      log_warn "$(_t "SITE_VARNISH_T_WARN_WOO_RULES" "$domain" "$VT_REASON")"
+    fi
+    VT_RESULT="nothing"
+    if [[ "$mode" == "on" && "$dry_run" -ne 1 ]]; then
+      if ! varnish_toggle_after "$domain" "$mode" "$([[ "$VI_disabled" == "1" ]] && echo 0 || echo 1)" "$VI_httpauth_path" "$VI_server" 0; then
+        VT_RESULT="failed"
+        return 1
+      fi
+    fi
+    return 0
+  fi
+  if [[ "$VT_WARN_TEMPLATE" -eq 1 ]]; then
+    log_warn "$(_t "SITE_VARNISH_T_WARN_TEMPLATE" "$domain")"
+  fi
+  if [[ "$VI_disabled" != "1" ]] && ! nginx -t >/dev/null 2>&1; then
+    log_error "$(_t "SITE_VARNISH_T_ERR_PRECHECK" "$domain" "$(_t "SITE_VARNISH_T_R_NGINX_T")")"
+    VT_RESULT="skipped"
+    return 1
+  fi
+  if [[ "$dry_run" -eq 1 ]]; then
+    log_info "$(_t "SITE_VARNISH_T_INFO_DRY_${mu}" "$domain" "$VT_ITEMS")"
+    [[ "$VI_disabled" == "1" ]] && log_info "$(_t "SITE_VARNISH_T_INFO_DISABLED_DRY" "$domain")"
+    VT_RESULT="dry-run"
+    return 0
+  fi
+
+  varnish_toggle_bdir "$domain" || { log_error "$(_t "SITE_VARNISH_T_ERR_BACKUP_DIR")"; return 1; }
+  log_info "$(_t "SITE_CF_ONLY_INFO_BACKUP" "$VT_BDIR")"
+  trap varnish_toggle_on_signal INT TERM HUP
+
+  local rc=0 err settings_done=0 vhost_done=0 enabled_site=1
+  [[ "$VI_disabled" == "1" ]] && enabled_site=0
+  local user="$VI_user" names="$VI_server_names" server="$VI_server" httpauth_path="$VI_httpauth_path"
+  local want_bool="true"
+  [[ "$mode" == "off" ]] && want_bool="false"
+
+  if [[ "$mode" == "on" ]]; then
+    varnish_ban_site "$domain" "$names"
+    if [[ "$VT_NEED_SETTINGS" -eq 1 ]]; then
+      rc=0
+      err=$(varnish_py set-enabled "$user" "$want_bool" "$VT_BDIR" 2>&1) || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        settings_done=1
+      elif [[ "$rc" -ne 3 ]]; then
+        log_error "$(_t "SITE_VARNISH_T_ERR_SETTINGS" "$domain" "$err")"
+        trap - INT TERM HUP
+        return 1
+      fi
+    fi
+    if [[ "$VT_NEED_VHOST" -eq 1 ]]; then
+      rc=0
+      varnish_toggle_edit_vhost "$domain" "$mode" || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        vhost_done=1
+      elif [[ "$rc" -ne 3 ]]; then
+        varnish_toggle_rollback "$domain" "$user" "$settings_done" 0 0
+        trap - INT TERM HUP
+        return 1
+      fi
+      if [[ "$vhost_done" -eq 1 && "$enabled_site" -eq 1 ]]; then
+        if ! varnish_toggle_nginx_apply "$domain"; then
+          varnish_toggle_rollback "$domain" "$user" "$settings_done" 1 1
+          trap - INT TERM HUP
+          return 1
+        fi
+      fi
+    fi
+  else
+    if [[ "$VT_NEED_VHOST" -eq 1 ]]; then
+      rc=0
+      varnish_toggle_edit_vhost "$domain" "$mode" || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        vhost_done=1
+      elif [[ "$rc" -ne 3 ]]; then
+        trap - INT TERM HUP
+        return 1
+      fi
+      if [[ "$vhost_done" -eq 1 && "$enabled_site" -eq 1 ]]; then
+        if ! varnish_toggle_nginx_apply "$domain"; then
+          varnish_toggle_rollback "$domain" "$user" 0 1 1
+          trap - INT TERM HUP
+          return 1
+        fi
+      fi
+    fi
+    if [[ "$VT_NEED_SETTINGS" -eq 1 ]]; then
+      rc=0
+      err=$(varnish_py set-enabled "$user" "$want_bool" "$VT_BDIR" 2>&1) || rc=$?
+      if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
+        # 流量已不經過 Varnish（這正是關閉要的結果），所以不還原 vhost；重跑 -varnish=off 會補齊
+        log_error "$(_t "SITE_VARNISH_T_WARN_OFF_SETTINGS_FAILED" "$domain" "$err")"
+        varnish_ban_site "$domain" "$names"
+        trap - INT TERM HUP
+        return 1
+      fi
+    fi
+    varnish_ban_site "$domain" "$names"
+  fi
+  trap - INT TERM HUP
+
+  # 驗證：再檢查一次實際結果
+  local ok=1
+  if ! varnish_inspect "$domain"; then
+    ok=0
+  elif [[ "$mode" == "on" ]]; then
+    [[ "$VI_settings" == "enabled" && "$VI_front" == "on" && "$VI_prepend" == "controller" ]] || ok=0
+  else
+    [[ "$VI_settings" == "disabled" && "$VI_front" == "off" && "$VI_prepend" == "none" ]] || ok=0
+  fi
+  if [[ "$ok" -ne 1 ]]; then
+    log_error "$(_t "SITE_VARNISH_T_ERR_VERIFY" "$domain" "$VT_BDIR")"
+    return 1
+  fi
+  VT_RESULT="done"
+  log_success "$(_t "SITE_VARNISH_T_OK_${mu}" "$domain" "$VT_ITEMS")"
+  varnish_toggle_after "$domain" "$mode" "$enabled_site" "$httpauth_path" "$server" 1
+}
+
+# varnish_toggle_after <domain> <on|off> <enabled_site 0|1> <httpauth_path 0|1> <server>
+#   [changed 0|1，預設 1；0＝這次沒有修改任何東西，不印「已更新」類的停用站提示]
+#   最後一步：httpauth -path 警告、停用站提示、開啟後實測（hit/miss/down）；down 時回傳 1
+varnish_toggle_after() {
+  local domain="$1" mode="$2" enabled_site="$3" httpauth_path="$4" server="$5" changed="${6:-1}"
+  if [[ "$httpauth_path" == "1" ]]; then
+    log_warn "$(_t "SITE_VARNISH_T_WARN_HTTPAUTH_PATH" "$domain")"
+  fi
+  if [[ "$enabled_site" -ne 1 ]]; then
+    [[ "$changed" -eq 1 ]] && log_info "$(_t "SITE_VARNISH_T_INFO_DISABLED_SITE" "$domain" "$domain")"
+    return 0
+  fi
+  if [[ "$mode" == "on" ]]; then
+    local pr
+    pr=$(varnish_py probe-varnish "$domain" "$server" 2>/dev/null || echo down)
+    case "$pr" in
+      hit) log_success "$(_t "SITE_VARNISH_T_INFO_PROBE_HIT" "$domain")" ;;
+      miss)
+        log_info "$(_t "SITE_VARNISH_T_INFO_PROBE_MISS" "$domain")"
+        if varnish_diagnose "$domain"; then
+          case "$VD_CONCLUSION" in
+            fix-vhost|fix-wfwaf|fix-both) log_warn "$(_t "SITE_VARNISH_T_HINT_FIX" "$domain" "$domain")" ;;
+            ok) ;;
+            *) log_warn "$(_t "SITE_VARNISH_T_HINT_OTHER" "$domain" "$(varnish_conclusion_text "$VD_CONCLUSION")")" ;;
+          esac
+        fi
+        ;;
+      *)
+        log_error "$(_t "SITE_VARNISH_T_ERR_PROBE_DOWN" "$domain" "$domain")"
+        VT_RESULT="failed"
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# varnish_toggle_rollback <domain> <user> <settings_done> <vhost_done> <reload_again>
+#   還原已經改過的部分；還原失敗時列出 settings.json 與 vhost 各自的現況與備份位置
+varnish_toggle_rollback() {
+  local domain="$1" user="$2" settings_done="$3" vhost_done="$4" reload_again="$5"
+  local s_state="ok" v_state="ok"
+  if [[ "$vhost_done" -eq 1 ]]; then
+    varnish_toggle_restore_vhost "$domain" || v_state="failed"
+    if [[ "$reload_again" -eq 1 && "$v_state" == "ok" ]]; then
+      if ! nginx -t >/dev/null 2>&1 || ! reload_nginx_wait; then v_state="failed"; fi
+    fi
+  fi
+  if [[ "$settings_done" -eq 1 ]]; then
+    varnish_py restore-settings "$user" "${VT_BDIR}/settings.json" >/dev/null 2>&1 || s_state="failed"
+  fi
+  if [[ "$s_state" == "failed" || "$v_state" == "failed" ]]; then
+    local cur_s="?" cur_v="?"
+    if varnish_inspect "$domain"; then cur_s="$VI_settings"; cur_v="${VI_front}/${VI_prepend}"; fi
+    log_error "$(_t "SITE_VARNISH_T_ERR_ROLLBACK_FAILED" "$domain" "$cur_s" "$cur_v" "$VT_BDIR")"
+  else
+    log_error "$(_t "SITE_VARNISH_T_ERR_ROLLED_BACK" "$domain")"
+  fi
+}
+
+# varnish_batch_off <dry_run>：-varnish=off -all（方案 2.10 第 5 點）
+varnish_batch_off() {
+  local dry_run="$1" exclude pat d
+  local -a ex_patterns=() todo=() skipped=()
+  local already=0
+  exclude=$(opt_get "exclude" "")
+  [[ -n "$exclude" ]] && IFS=',' read -ra ex_patterns <<< "$exclude"
+  local site_list
+  site_list=$(varnish_py list "$VARNISH_DB") || { log_error "$(_t "SITE_ERR_LIST_SITES" "$VARNISH_DB")"; return 1; }
+  printf "%-32s %-9s %-8s %s\n" "Domain" "settings" "front" "$(_t "SITE_VARNISH_COL_RESULT")"
+  echo "---------------------------------------------------------------------------------------------------"
+  while IFS= read -r d; do
+    [[ -z "$d" ]] && continue
+    local excluded=0
+    for pat in ${ex_patterns[@]+"${ex_patterns[@]}"}; do
+      if domain_matches_exclude "$d" "$pat"; then excluded=1; break; fi
+    done
+    [[ "$excluded" -eq 1 ]] && continue
+    local res=""
+    if ! varnish_inspect "$d"; then
+      res="$(_t "SITE_VARNISH_T_BATCH_SKIP" "$VI_ERROR")"; skipped+=("$d")
+    elif ! varnish_toggle_check off; then
+      res="$(_t "SITE_VARNISH_T_BATCH_SKIP" "$VT_REASON")"; skipped+=("$d")
+    else
+      varnish_toggle_needs off
+      if [[ "$VT_NEED_SETTINGS" -eq 0 && "$VT_NEED_VHOST" -eq 0 ]]; then
+        res="$(_t "SITE_VARNISH_T_BATCH_ALREADY_OFF")"; already=$((already + 1))
+      else
+        res="$(_t "SITE_VARNISH_T_BATCH_TODO_ROW" "$VT_ITEMS")"; todo+=("$d")
+      fi
+    fi
+    printf "%-32s %-9s %-8s %s\n" "$d" "${VI_settings:--}" "${VI_front:--}" "$res"
+  done <<< "$site_list"
+  echo ""
+  log_info "$(_t "SITE_VARNISH_T_BATCH_SUMMARY" "${#todo[@]}" "$already" "${#skipped[@]}")"
+  [[ ${#todo[@]} -eq 0 ]] && return 0
+  if [[ "$dry_run" -eq 1 ]]; then
+    log_info "$(_t "SITE_CF_ONLY_BATCH_DRY_RUN")"
+    return 0
+  fi
+  require_tty_or_yes || return 1
+  if ! prompt_confirm "$(_t "SITE_VARNISH_T_BATCH_PROMPT" "${#todo[@]}")" "n"; then
+    log_info "$(_t "SITE_CF_ONLY_CANCELLED")"
+    return 0
+  fi
+  VT_OUTER=$(umask 077; mkdir -p "$VARNISH_BACKUP_BASE" && mktemp -d "${VARNISH_BACKUP_BASE}/$(date +%Y%m%d_%H%M%S)-batch-off.XXXXXX") || {
+    log_error "$(_t "SITE_VARNISH_T_ERR_BACKUP_DIR")"; return 1; }
+  log_info "$(_t "SITE_CF_ONLY_INFO_BACKUP" "$VT_OUTER")"
+  local ok=0 failed=()
+  for d in "${todo[@]}"; do
+    echo -e "\n${C_CYAN}>>> ${d}${C_NC}"
+    if varnish_toggle_site "$d" off 0 0; then ok=$((ok + 1)); else failed+=("$d"); fi
+  done
+  VT_OUTER=""
+  echo ""
+  if [[ ${#failed[@]} -eq 0 ]]; then
+    log_success "$(_t "SITE_CF_ONLY_BATCH_DONE" "$ok" "${#todo[@]}")"
+    return 0
+  fi
+  log_error "$(_t "SITE_CF_ONLY_BATCH_PARTIAL" "$ok" "${#todo[@]}" "${failed[*]}")"
+  return 1
+}
+
 # site_varnish <domain>
+#   clp site <domain> -varnish=on | -varnish=off [-dry-run] [-force]（-force 只用於 WooCommerce 站缺排除規則時）
+#   clp site -varnish=off -all [-exclude=...] [-dry-run] [-y]（-varnish=on -all 一律拒絕）
 #   clp site <domain> -varnish=status | -varnish=fix [-dry-run]
 #   clp site -varnish=status
 #   clp site -varnish=fix -all [-exclude=...] [-dry-run] [-y]
@@ -6046,6 +6538,22 @@ site_varnish() {
       require_site_exists "$domain" "-varnish" || return 1
       varnish_status "$domain" || return 1
       varnish_fix_site "$domain" "$dry_run"
+      ;;
+    on|off)
+      if [[ "$all" -eq 1 ]]; then
+        if [[ "$val" == "on" ]]; then
+          log_error "$(_t "SITE_VARNISH_T_ERR_ON_ALL")"; return 1
+        fi
+        [[ -n "$domain" ]] && { log_error "$(_t "SITE_CF_ONLY_ERR_ALL_WITH_DOMAIN")"; return 1; }
+        varnish_batch_off "$dry_run"
+        return $?
+      fi
+      [[ -z "$domain" ]] && { log_error "$(_t "SITE_VARNISH_ERR_USAGE")"; return 1; }
+      require_site_exists "$domain" "-varnish" || return 1
+      local force=0 trc=0
+      has_opt "force" && force=1
+      varnish_toggle_site "$domain" "$val" "$dry_run" "$force" || trc=$?
+      return "$trc"
       ;;
     *)
       log_error "$(_t "SITE_VARNISH_ERR_USAGE")"

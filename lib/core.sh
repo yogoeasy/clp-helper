@@ -444,6 +444,48 @@ clp_auto_yes() {
     has_opt "non_interactive" || has_opt "non-interactive"
 }
 
+# _nginx_active_workers <master_pid>：仍在接受新連線的 worker PID（不含 reload 後正在結束的舊 worker）
+_nginx_active_workers() {
+  local master="$1" pid title
+  for pid in $(pgrep -P "$master" 2>/dev/null || true); do
+    title=$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline") || continue
+    if [[ "$title" == *"worker process"* && "$title" != *"shutting down"* ]]; then
+      echo "$pid"
+    fi
+  done
+}
+
+# reload_nginx_wait：套用設定；reload 失敗時報錯（vhost 已更新但尚未生效），不可顯示成功
+#   reload 只是送信號給 nginx 主行程，新設定要等新的 worker 啟動、舊的 worker 進入結束狀態才生效
+#   （實測約 2 秒）：等到舊 worker 都不再接受新連線才回傳，最多 15 秒；逾時表示 nginx 沒有載入新設定
+reload_nginx_wait() {
+  local master="" old="" pid title i pending
+  master=$(cat /run/nginx.pid 2>/dev/null || true)
+  if [[ "$master" =~ ^[0-9]+$ && -d "/proc/${master}" ]]; then
+    old=$(_nginx_active_workers "$master")
+  fi
+  if ! systemctl reload nginx 2>/dev/null && ! nginx -s reload 2>/dev/null; then
+    log_error "$(_t "CORE_ERR_NGINX_RELOAD")"
+    return 1
+  fi
+  # 找不到主行程或 worker 時無法判斷，沿用原本的行為
+  [[ -n "$old" ]] || return 0
+  for ((i = 0; i < 75; i++)); do
+    pending=0
+    for pid in $old; do
+      title=$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline") || continue
+      if [[ -n "$title" && "$title" != *"shutting down"* ]]; then
+        pending=1
+        break
+      fi
+    done
+    [[ "$pending" -eq 0 ]] && return 0
+    sleep 0.2
+  done
+  log_error "$(_t "CORE_ERR_NGINX_RELOAD")"
+  return 1
+}
+
 # require_tty_or_yes：沒有終端機又沒有 -y 時報錯並回傳 1（AGENTS.md 第 8 節：不可讓 read 讀到 EOF 後靜默中止，
 #   也不可在沒有確認的情況下套用預設值）。會詢問確認的指令在任何修改之前呼叫。
 require_tty_or_yes() {
@@ -1112,7 +1154,7 @@ reject_extra_positionals() {
     if [[ -n "$sname" ]]; then
       # 密碼／token 不可由命令列傳入（會出現在 ps 與 log），也不建議改用 -選項=值
       log_info "$(_t "CORE_HINT_SECRET_NOT_ON_CMDLINE" "$sname")"
-    elif [[ -n "$prev_opt" && "$prev_opt" =~ ^(delete|del|add|path|whitelist|list|user|username|cf-waf|cf_waf|file|expire|to|type|ufw|allow|deny|icmp|unban|install|ssl|clone-from|clone_from|migrate|from|timezone|dns|smtp|exclude|port|max-children|idle-timeout|max-requests)$ ]]; then
+    elif [[ -n "$prev_opt" && "$prev_opt" =~ ^(delete|del|add|path|whitelist|list|user|username|cf-waf|cf_waf|file|expire|to|type|ufw|allow|deny|icmp|unban|install|ssl|clone-from|clone_from|migrate|from|timezone|dns|smtp|exclude|varnish|port|max-children|idle-timeout|max-requests)$ ]]; then
       # 若緊接在需要帶值的選項後面（例如 -cf-waf off、-delete user、-file backup.sql.gz、-expire 30d、-ufw off）
       log_info "$(_t "CORE_HINT_OPT_VALUE_FORMAT" "$prev_opt" "$shown")"
     elif [[ -n "$_known_flags" && "$extra_lower" =~ ^(${_known_flags})$ ]]; then

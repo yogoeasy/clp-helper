@@ -31,11 +31,14 @@ import sys
 
 STATE_PREFIX = '# clp-httpauth: '
 DOMAIN_RE = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
-# 路徑會放進雙引號中的 regex：拒絕會破壞或注入設定的字元，$ 會被 nginx 當成變數
+# 路徑會放進雙引號中的 regex：拒絕會破壞或注入設定的字元；拒絕 $ 是因為 PCRE_META 沒有跳脫 $，
+# 放進 regex 會變成「結尾」錨點，而不是比對字面上的 $
 PATH_BAD_RE = re.compile(r'[\s\\{};#\'"$\x00-\x1f\x7f]')
 FILE_BAD_RE = re.compile(r'[\s\\{};#\'"$\x00-\x1f\x7f]')
 PCRE_META = set('.^*+?()[]|')
-WPADMIN_RE = r'/(wp-admin/|wp-login\.php)'
+# admin-ajax.php 例外（計畫 66）：只排除 $uri 剛好是 .../wp-admin/admin-ajax.php；
+# 用 \z（PCRE 的絕對結尾）而不是 $，因為 $ 也會比對結尾 \n 之前（%0a 解碼後）
+WPADMIN_RE = r'/(wp-admin/(?!admin-ajax\.php\z)|wp-login\.php)'
 REALM_WPADMIN = 'Restricted Area'
 REALM_PATH = 'Restricted Access'
 

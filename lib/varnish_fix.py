@@ -11,6 +11,15 @@ Usage:
       writes the edited vhost to <out_file>
   varnish_fix.py fix-wfwaf <site_root> <user> <backup_dir>
       adds the controller include to <site_root>/wordfence-waf.php (backup in <backup_dir>)
+  varnish_fix.py inspect <db> <domain>
+      stdout: key=value lines for `clp site -varnish=on|off` (read-only, never exits early)
+  varnish_fix.py set-vhost <vhost> <on|off> <server> <controller> <out_file>
+      edits only the front proxy_pass and the auto_prepend_file line; writes <out_file>
+  varnish_fix.py set-enabled <user> <true|false> <backup_dir>
+      sets "enabled" in ~/.varnish-cache/settings.json (backup in <backup_dir>)
+  varnish_fix.py restore-settings <user> <backup_file>
+  varnish_fix.py probe-varnish <domain> <server>
+      stdout: hit | miss | down  (two requests to Varnish itself)
   varnish_fix.py probe <domain>
       stdout: yes | no  (X-Cache-Lifetime from the 8080 backend)
 
@@ -38,15 +47,20 @@ Exit status: 0 success (fix-*: changed), 3 fix-*: nothing to change,
 import datetime
 import json
 import os
+import pwd
 import re
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from clp_fileops import read_bytes_nofollow, read_text_nofollow, safe_atomic_write  # noqa: E402
+from clp_fileops import (open_dir_tree_nofollow, open_regular_nofollow, read_bytes_nofollow,  # noqa: E402
+                         read_text_nofollow, safe_atomic_write)
 
 DOMAIN_RE = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
 USER_RE = re.compile(r'^[a-z_][a-z0-9_.-]{0,63}$')
@@ -432,6 +446,537 @@ def cmd_diagnose(db, domain):
     done("unknown")
 
 
+# ------------------------------------------------------------------ on / off (plan 67)
+# 前端 proxy_pass 與 8080 區塊 PHP_VALUE 只改這兩處；settings.json 只改 enabled。
+NGINX_DIR = os.environ.get("CLP_NGINX_DIR") or "/etc/nginx"
+SETTINGS_MAX = 65536
+SERVER_WL_RE = re.compile(r'(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})')
+LOCAL_PROXY_RE = re.compile(r'http://(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})')
+PROXY_LINE_RE = re.compile(r'^(\s*proxy_pass\s+)([^\s;]+)(\s*;)(\s*)$')
+OFF_PROXY = "http://127.0.0.1:8080"
+WOO_EXCLUDES = ["^/wc-api", "^/wp-json/wc/store", "^/wp-admin", "^/wp-cron.php"]
+WOO_PARAMS = ["wc-api", "wc-ajax", "add-to-cart"]
+ROOTDIR_RE = re.compile(r'^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
+
+
+def home_file(user, rel):
+    """/home/<user>/<rel>（CLP_HOME_DIR 可改基底，與 clp_fileops 相同）"""
+    return os.path.join(os.environ.get("CLP_HOME_DIR") or "/home", user, rel)
+
+
+def norm_server(s):
+    """settings.json 的 server 白名單（見方案 2.4）：回傳正規化字串，不符合回傳 None。"""
+    if not isinstance(s, str):
+        return None
+    s = s.strip("/")
+    m = SERVER_WL_RE.fullmatch(s)
+    if not m:
+        return None
+    port = int(m.group(2))
+    if port > 65535 or port == 8080:
+        return None
+    return s
+
+
+def classify_front(cur, server):
+    """off | on | varnish | other（依序比對，先符合的就是結果）。"""
+    if cur == OFF_PROXY:
+        return "off"
+    if server and cur == "http://" + server:
+        return "on"
+    m = LOCAL_PROXY_RE.fullmatch(cur or "")
+    if m and 1 <= int(m.group(2)) <= 65535 and int(m.group(2)) != 8080:
+        return "varnish"
+    return "other"
+
+
+def braces_balanced(lines):
+    depth = 0
+    for line in lines:
+        code = PLACEHOLDER_RE.sub('x', strip_comment(line))
+        depth += code.count('{') - code.count('}')
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def front_span(lines):
+    """(server_start, server_end, loc_start, loc_end) of the single front 'location /'; None when not found."""
+    pl = [PLACEHOLDER_RE.sub(r'__clp_ph_\1__', l) for l in lines]
+    found = []
+    for s, e in server_blocks(pl):
+        if any(LISTEN_8080_RE.match(l) for l in pl[s:e + 1]):
+            continue
+        locs = [i for i in range(s, e + 1) if LOCATION_ROOT_RE.match(strip_comment(pl[i]))]
+        if len(locs) > 1:
+            return None
+        if len(locs) == 1:
+            found.append((s, e, locs[0]))
+    if len(found) != 1:
+        return None
+    s, e, loc = found[0]
+    depth = 0
+    for j in range(loc, len(pl)):
+        code = strip_comment(pl[j])
+        depth += code.count('{') - code.count('}')
+        if depth == 0:
+            return s, e, loc, j
+    return None
+
+
+def front_proxy_line(lines):
+    """(index, value) of the one standalone proxy_pass line of the front 'location /'; None otherwise."""
+    if not braces_balanced(lines):
+        return None
+    span = front_span(lines)
+    if span is None:
+        return None
+    _, _, a, b = span
+    idx = [i for i in range(a + 1, b) if re.match(r'^\s*proxy_pass\s', strip_comment(lines[i]))]
+    if len(idx) != 1:
+        return None
+    m = PROXY_LINE_RE.match(lines[idx[0]])
+    if not m:
+        return None
+    return idx[0], m.group(2)
+
+
+def prepend_lines(lines, controller):
+    """Indexes of the standalone auto_prepend_file=<controller>; lines of the 8080 PHP_VALUE."""
+    a, b = php_value_range(lines)
+    pat = re.compile(r'^\s*auto_prepend_file\s*=\s*%s\s*;\s*$' % re.escape(controller))
+    return [i for i in range(a, b + 1) if pat.match(lines[i])]
+
+
+def upload_anchor(lines):
+    """Index of the one upload_max_filesize line of PHP_VALUE that is not the last value line; None otherwise."""
+    a, b = php_value_range(lines)
+    ups = [i for i in range(a, b + 1) if re.match(r'^\s*upload_max_filesize\s*=', lines[i])]
+    if len(ups) != 1 or lines[ups[0]].rstrip().endswith('";'):
+        return None
+    return ups[0]
+
+
+def _quiet(fn, *args):
+    """Run fn; None when it ends with fail() (SystemExit)."""
+    saved = sys.stderr
+    dn = None
+    try:
+        dn = open(os.devnull, "w")
+        sys.stderr = dn
+        return fn(*args)
+    except SystemExit:
+        return None
+    finally:
+        sys.stderr = saved
+        if dn is not None:
+            dn.close()
+
+
+def locate_vhost(domain):
+    """(state, path, disabled): state = ok | ambiguous | symlink | missing."""
+    en = os.path.join(NGINX_DIR, "sites-enabled", domain + ".conf")
+    av = os.path.join(NGINX_DIR, "sites-available", domain + ".conf")
+    e, a = os.path.lexists(en), os.path.lexists(av)
+    if e and a:
+        return "ambiguous", None, 0
+    p = en if e else av if a else None
+    if p is None:
+        return "missing", None, 0
+    if os.path.islink(p):
+        return "symlink", p, 0
+    if not os.path.isfile(p):
+        return "missing", p, 0
+    return "ok", p, 0 if e else 1
+
+
+def read_vhost_lines(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError("not a regular file: %s" % path)
+        data = f.read(4 * 1024 * 1024 + 1)
+    if len(data) > 4 * 1024 * 1024:
+        raise OSError("vhost larger than 4 MiB: %s" % path)
+    return data.decode("utf-8").split("\n")
+
+
+def read_settings(user):
+    """(status, obj, raw): status = enabled | disabled | missing | invalid | error.
+    One fd: open without following symlinks, fstat on that fd, then read (no stat-then-read race)."""
+    path = home_file(user, ".varnish-cache/settings.json")
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return "error", None, None
+    try:
+        fd = open_regular_nofollow(path, user=user)
+    except FileNotFoundError:
+        return "missing", None, None
+    except OSError:
+        return "error", None, None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != pw.pw_uid or st.st_gid != pw.pw_gid or (st.st_mode & 0o7000):
+            return "error", None, None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(SETTINGS_MAX + 1)
+    except OSError:
+        return "error", None, None
+    finally:
+        os.close(fd)
+    if len(raw) > SETTINGS_MAX:
+        return "error", None, None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        # UnicodeDecodeError（非 UTF-8）也是 ValueError：與 json 解析失敗一樣視為檔案不可用
+        return "error" if not _is_utf8(raw) else "invalid", None, None
+    if not isinstance(obj, dict) or not isinstance(obj.get("enabled"), bool):
+        return "invalid", None, None
+    return ("enabled" if obj["enabled"] else "disabled"), obj, raw
+
+
+def _is_utf8(raw):
+    try:
+        raw.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def settings_text(obj):
+    """Same format as clp-varnish-excludes.sh: indent 4, '/' escaped, ensure_ascii, trailing newline."""
+    return json.dumps(obj, indent=4).replace("/", "\\/") + "\n"
+
+
+def woo_state(user, root_dir):
+    """no | yes | symlink | error: is <root>/wp-content/plugins/woocommerce a directory (not followed)."""
+    abs_prefix = "/home/%s/htdocs/" % user
+    if root_dir.startswith(abs_prefix):
+        root_dir = root_dir[len(abs_prefix):]
+    if not ROOTDIR_RE.match(root_dir) or any(p in ("", ".", "..") for p in root_dir.split("/")):
+        return "error"
+    base_home = os.path.realpath(os.environ.get("CLP_HOME_DIR") or "/home").rstrip("/")
+    home_user_dir = "%s/%s" % (base_home, user)
+    target_dir = "%s/htdocs/%s/wp-content/plugins" % (home_user_dir, root_dir)
+    try:
+        dfd, fds = open_dir_tree_nofollow(home_user_dir, target_dir)
+    except FileNotFoundError:
+        return "no"
+    except OSError:
+        return "error"
+    try:
+        try:
+            st = os.stat("woocommerce", dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return "no"
+        except OSError:
+            return "error"
+        if stat.S_ISLNK(st.st_mode):
+            return "symlink"
+        return "yes" if stat.S_ISDIR(st.st_mode) else "error"
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def controller_state(user):
+    """ok | symlink | missing | error: ~/.varnish-cache/controller.php, parents opened with O_NOFOLLOW (clp_fileops)."""
+    base_home = os.path.realpath(os.environ.get("CLP_HOME_DIR") or "/home").rstrip("/")
+    home_user_dir = "%s/%s" % (base_home, user)
+    try:
+        dfd, fds = open_dir_tree_nofollow(home_user_dir, home_user_dir + "/.varnish-cache")
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    try:
+        try:
+            st = os.stat("controller.php", dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "error"
+        if stat.S_ISLNK(st.st_mode):
+            return "symlink"
+        return "ok" if stat.S_ISREG(st.st_mode) else "missing"
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def tcp_open(server):
+    host, _, port = server.rpartition(":")
+    host = host.strip("[]")
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = None
+    try:
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(3)
+        return s.connect_ex((host, int(port))) == 0
+    except (OSError, ValueError):
+        return False
+    finally:
+        if s is not None:
+            s.close()
+
+
+def cmd_inspect(db, domain):
+    if not DOMAIN_RE.match(domain):
+        fail("invalid domain: %s" % domain)
+    conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=15)
+    try:
+        row = conn.execute("SELECT type, varnish_cache, user, vhost_template, root_directory FROM site "
+                           "WHERE domain_name = ?", (domain,)).fetchone()
+        others = {d.lower() for (d,) in conn.execute("SELECT domain_name FROM site WHERE domain_name != ?", (domain,))}
+    finally:
+        conn.close()
+    if row is None:
+        fail("site not found in CloudPanel database: %s" % domain)
+    stype, vdb, user, template, root_dir = row[0], 1 if row[1] else 0, row[2], row[3] or "", row[4] or ""
+    if not USER_RE.match(user or ""):
+        fail("unexpected site user: %r" % user)
+    out = {"type": stype, "varnish_db": str(vdb), "user": user, "vhost": "-", "vhost_path": "-", "disabled": "0",
+           "settings": "-", "server": "-", "server_ok": "0", "listen": "-", "controller": "-", "front": "-",
+           "prepend": "-", "anchor_front": "0", "anchor_insert": "0", "anchor_remove": "0",
+           "tpl_varnish": "0", "tpl_php_settings": "0", "tpl_hardcoded": "0", "server_names": domain.lower(),
+           "httpauth_path": "0", "woo": "-", "woo_rules": "-", "woo_missing": "-"}
+    order = list(out.keys())
+
+    def done():
+        for k in order:
+            print("%s=%s" % (k, out[k]))
+        sys.exit(0)
+
+    if stype != "php" or vdb != 1:
+        done()
+
+    # settings.json
+    status, obj, _raw = read_settings(user)
+    out["settings"] = status
+    server = None
+    if obj is not None:
+        server = norm_server(obj.get("server"))
+        if server:
+            out["server"], out["server_ok"] = server, "1"
+            out["listen"] = "open" if tcp_open(server) else "closed"
+    # controller.php
+    out["controller"] = controller_state(user)
+    # template
+    out["tpl_varnish"] = "1" if template_uses_placeholder(template) else "0"
+    out["tpl_php_settings"] = "1" if re.search(r'\{\{\s*php_settings\s*\}\}', template) else "0"
+    hard = re.search(r'auto_prepend_file', template) is not None
+    for m in re.finditer(r'proxy_pass\s+https?://(?:127\.0\.0\.1|\[::1\]):([0-9]+)', template):
+        if m.group(1) != "8080":
+            hard = True
+    out["tpl_hardcoded"] = "1" if hard else "0"
+    # vhost
+    state, path, disabled = locate_vhost(domain)
+    out["vhost"], out["disabled"] = state, str(disabled)
+    if path:
+        out["vhost_path"] = path
+    lines = None
+    if state == "ok":
+        try:
+            lines = read_vhost_lines(path)
+        except (OSError, ValueError):
+            out["vhost"] = "unreadable"
+    if lines is not None:
+        controller = controller_path(user)
+        fl = front_proxy_line(lines)
+        if fl is None:
+            out["front"] = "error"
+        else:
+            out["anchor_front"] = "1"
+            out["front"] = classify_front(fl[1], server)
+        pst = _quiet(vhost_prepend, lines, controller)
+        out["prepend"] = {"absent": "none", "present": "controller", "other": "other"}.get(pst, "error")
+        if pst is not None:
+            out["anchor_insert"] = "1" if upload_anchor(lines) is not None else "0"
+            out["anchor_remove"] = "1" if len(prepend_lines(lines, controller)) == 1 else "0"
+        names = []
+        span = front_span(lines) if braces_balanced(lines) else None
+        if span:
+            for i in range(span[0], span[1] + 1):
+                m = re.match(r'^\s*server_name\s+([^;]+);', strip_comment(lines[i]))
+                if m:
+                    for tok in m.group(1).split():
+                        tok = tok.lower()
+                        if DOMAIN_RE.match(tok) and tok not in others and tok not in names:
+                            names.append(tok)
+        if names:
+            out["server_names"] = ",".join(names)
+        if any(l.strip().startswith("# --- CLP HTTPAUTH PATH:") for l in lines):
+            out["httpauth_path"] = "1"
+    # WooCommerce rules
+    out["woo"] = woo_state(user, root_dir)
+    if out["woo"] == "yes":
+        if obj is None:
+            out["woo_rules"] = "error"
+        else:
+            ex, pa = obj.get("excludes", []), obj.get("excludedParams", [])
+            if (not isinstance(ex, list) or not isinstance(pa, list)
+                    or not all(isinstance(x, str) for x in ex + pa)):
+                out["woo_rules"] = "badtype"
+            else:
+                have = {x.strip() for x in ex}
+                miss = [x for x in WOO_EXCLUDES if x not in have] + [x for x in WOO_PARAMS if x not in pa]
+                out["woo_rules"] = "missing" if miss else "ok"
+                if miss:
+                    out["woo_missing"] = ",".join(miss)
+    done()
+
+
+def cmd_set_vhost(vhost, mode, server, controller, out):
+    if mode not in ("on", "off"):
+        fail("mode must be on or off")
+    cm = re.fullmatch(r'/home/([^/]+)/\.varnish-cache/controller\.php', controller)
+    if not cm or not USER_RE.match(cm.group(1)):
+        fail("invalid controller path")
+    try:
+        lines = read_vhost_lines(vhost)
+    except (OSError, UnicodeDecodeError) as exc:
+        fail("cannot read the vhost: %s" % exc)
+    if not braces_balanced(lines):
+        fail("unbalanced braces in the vhost; not modified")
+    fl = front_proxy_line(lines)
+    if fl is None:
+        fail("expected exactly one standalone proxy_pass in the front 'location /'; not modified")
+    pi, cur = fl
+    changed = []
+    if mode == "on":
+        srv = norm_server(server)
+        if srv is None:
+            fail("server is not allowed: %r" % server)
+        target = "http://" + srv
+        if classify_front(cur, srv) not in ("off", "on"):
+            fail("front-end proxy_pass is %s; not modified" % cur)
+    else:
+        target = OFF_PROXY
+        if classify_front(cur, None) not in ("off", "varnish"):
+            fail("front-end proxy_pass is %s; not modified" % cur)
+    if cur != target:
+        m = PROXY_LINE_RE.match(lines[pi])
+        lines[pi] = m.group(1) + target + m.group(3) + m.group(4)
+        changed.append("proxy")
+    # PHP_VALUE
+    pst = vhost_prepend(lines, controller)
+    if pst == "other":
+        fail("PHP_VALUE already has a different auto_prepend_file; not modified")
+    if mode == "on" and pst == "absent":
+        i = upload_anchor(lines)
+        if i is None:
+            fail("expected exactly one upload_max_filesize line in PHP_VALUE that is not the last line; not modified")
+        indent = re.match(r'^(\s*)', lines[i]).group(1)
+        lines.insert(i + 1, "%sauto_prepend_file=%s;" % (indent, controller))
+        changed.append("prepend")
+    elif mode == "off" and pst == "present":
+        idx = prepend_lines(lines, controller)
+        if len(idx) != 1:
+            fail("the auto_prepend_file line is not on a line of its own; not modified")
+        del lines[idx[0]]
+        changed.append("prepend")
+    if not changed:
+        sys.exit(3)
+    if not braces_balanced(lines):
+        fail("internal error: unbalanced braces after the edit")
+    # re-check the result
+    fl2 = front_proxy_line(lines)
+    if fl2 is None or fl2[1] != target:
+        fail("internal error: front-end proxy_pass check failed after the edit")
+    want = "present" if mode == "on" else "absent"
+    if vhost_prepend(lines, controller) != want:
+        fail("internal error: auto_prepend_file check failed after the edit")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(",".join(changed))
+
+
+def cmd_set_enabled(user, value, backup_dir):
+    if not USER_RE.match(user):
+        fail("invalid user")
+    if value not in ("true", "false"):
+        fail("value must be true or false")
+    want = value == "true"
+    status, obj, raw = read_settings(user)
+    if obj is None:
+        fail("settings.json is %s; not modified" % status)
+    if obj["enabled"] is want:
+        sys.exit(3)
+    bak = os.path.join(backup_dir, "settings.json")
+    bfd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(bfd, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    obj["enabled"] = want
+    path = home_file(user, ".varnish-cache/settings.json")
+    safe_atomic_write(path, settings_text(obj).encode("utf-8"), user=user, allow_create=False)
+    status2, obj2, _ = read_settings(user)
+    if obj2 is None or obj2["enabled"] is not want:
+        fail("settings.json check failed after writing (%s)" % status2)
+
+
+def cmd_restore_settings(user, backup_file):
+    if not USER_RE.match(user):
+        fail("invalid user")
+    fd = os.open(backup_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            fail("backup is not a regular file")
+        raw = f.read(SETTINGS_MAX + 1)
+    if len(raw) > SETTINGS_MAX:
+        fail("backup larger than 64 KB")
+    safe_atomic_write(home_file(user, ".varnish-cache/settings.json"), raw, user=user, allow_create=False)
+
+
+def _varnish_request(server, domain):
+    """('down', None) | ('ok', headers)"""
+    req = urllib.request.Request("http://%s/" % server, headers={
+        "Host": domain, "X-Forwarded-Proto": "https", "User-Agent": "clp-helper-varnish-probe"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    try:
+        resp = opener.open(req, timeout=30)
+        resp.read(65536)
+        return "ok", resp.headers
+    except urllib.error.HTTPError as e:
+        if e.code in (502, 503):
+            return "down", None
+        return "ok", e.headers
+    except Exception:
+        return "down", None
+
+
+def probe_varnish(domain, server):
+    import time
+    st, _h = _varnish_request(server, domain)
+    if st == "down":
+        return "down"
+    time.sleep(1)
+    st, h = _varnish_request(server, domain)
+    if st == "down":
+        return "down"
+    ids = re.findall(r'[0-9]+', h.get("X-Varnish", "") or "")
+    try:
+        age = int((h.get("Age", "0") or "0").strip())
+    except ValueError:
+        age = 0
+    # CloudPanel 預設的 VCL 把 Age 改名成 X-Cache-Age 並移除 X-Varnish，所以也看 X-Cache-Age
+    try:
+        xage = int((h.get("X-Cache-Age", "0") or "0").strip())
+    except ValueError:
+        xage = 0
+    return "hit" if len(ids) >= 2 or age > 0 or xage > 0 else "miss"
+
+
 def main(argv):
     if len(argv) < 2:
         fail(__doc__)
@@ -444,6 +989,18 @@ def main(argv):
         cmd_fix_vhost(*args)
     elif cmd == "fix-wfwaf" and len(args) == 3:
         cmd_fix_wfwaf(*args)
+    elif cmd == "inspect" and len(args) == 2:
+        cmd_inspect(*args)
+    elif cmd == "set-vhost" and len(args) == 5:
+        cmd_set_vhost(*args)
+    elif cmd == "set-enabled" and len(args) == 3:
+        cmd_set_enabled(*args)
+    elif cmd == "restore-settings" and len(args) == 2:
+        cmd_restore_settings(*args)
+    elif cmd == "probe-varnish" and len(args) == 2:
+        if not DOMAIN_RE.match(args[0]) or norm_server(args[1]) is None:
+            fail("invalid domain or server")
+        print(probe_varnish(args[0], norm_server(args[1])))
     elif cmd == "probe" and len(args) == 1:
         if not DOMAIN_RE.match(args[0]):
             fail("invalid domain")

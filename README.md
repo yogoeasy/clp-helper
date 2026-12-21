@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.4.1 (build 2026-11-22 08:39:11)`
+Output example:`CLP Helper v1.5.0 (build 2026-12-21 18:13:45)`
 
 Display global help menu:
 
@@ -654,7 +654,24 @@ sudo clp site -cf-only=off -all
 - **Not combined with an IP whitelist**: with a Basic Auth IP whitelist on the same site (clp `httpauth -whitelist`, or Whitelisted IPs under CloudPanel's Basic Auth), nginx combines the whitelist (`satisfy any`) with the Cloudflare allow list. Visitors through Cloudflare always need the password (the server sees a Cloudflare IP, so the whitelist never matches), while anyone connecting directly gets in with the right password or a whitelisted IP. CloudPanel's own Basic Auth and clp httpauth protection still written in the vhost (old format) behave the same way. clp warns when both are set; clear the whitelist if you need Cloudflare only. clp httpauth protection kept in nginx hook files (⑪) does not use `satisfy any`: direct connections stay blocked, and the whitelist only skips the password for visitors whose address nginx sees.
 - **Firewall check**: ports 8080 (nginx backend) and 6081 (Varnish) are not covered by this setting. clp warns when UFW is not active or allows those ports.
 
-#### ⑨ Varnish Not Caching? (`clp site <domain> -varnish=status|fix`)
+#### ⑨ Varnish On/Off and Not Caching? (`clp site <domain> -varnish=on|off|status|fix`)
+
+**Turn Varnish on or off** (the same switch as the Varnish Cache tab in CloudPanel, without opening the panel and without regenerating the whole vhost):
+
+```bash
+sudo clp site example.com -varnish=on  -dry-run   # only show what would change
+sudo clp site example.com -varnish=on
+sudo clp site example.com -varnish=off
+sudo clp site -varnish=off -all -dry-run [-exclude="test."]   # -varnish=on -all is not allowed
+```
+
+- It changes only `enabled` in `/home/<user>/.varnish-cache/settings.json` and two places in the vhost (the front-end `location /` `proxy_pass`, and the `auto_prepend_file` line in the 8080 `PHP_VALUE`). Everything else in the vhost (including httpauth and nginx hooks) is left alone. The CloudPanel database is not changed, and a disabled site keeps its state (only the file in `sites-available` is edited).
+- It checks first and changes nothing when something is off: the site must be a PHP site with `varnish_cache=1` in the CloudPanel database (it has a `.varnish-cache` folder), the vhost layout must be the expected one, `settings.json` must be a valid JSON object owned by the site user whose `server` is `127.0.0.1:<port>` or `[::1]:<port>`, `controller.php` must exist, and (for `on`) Varnish must be listening, otherwise the site would return 502. `off` also works when Varnish or `server` is broken.
+- WooCommerce sites: if `settings.json` lacks the exclude rules (`^/wc-api`, `^/wp-json/wc/store`, `^/wp-admin`, `^/wp-cron.php` in `excludes`; `wc-api`, `wc-ajax`, `add-to-cart` in `excludedParams`), `on` stops; add `-force` to continue anyway.
+- Backups go to `/root/.clp/varnish-backup/<time>-<domain>.<random>/`; when turning on, any failure restores `settings.json` and the vhost; when turning off, a failure after the vhost was changed does not put the vhost back (traffic already bypasses Varnish), and running `-varnish=off` again finishes `settings.json`. With `-all` the backups go to `<time>-batch-off.<random>/<domain>/`. Turning on or off clears the site's cached pages in Varnish (`varnishadm ban`), and after turning on, clp checks that Varnish answers. It does not ask for confirmation for a single site; `-all` lists the sites first and asks (`-y` to skip).
+- The CloudPanel event log does not record these changes (clp never writes the CloudPanel database).
+
+**Diagnose and fix caching**
 
 The CloudPanel UI may show Varnish as enabled while the site is not cached at all: every request still runs PHP, and a traffic spike can exhaust memory. Use these commands to check and fix it.
 
@@ -707,10 +724,10 @@ rc=0; out=$(clp site -varnish=status -check) || rc=$?
 **Why caching does not happen**
 
 1. **Varnish only caches pages for which PHP sends `Cache-Control`**: `/home/<user>/.varnish-cache/controller.php` sends those headers and must be loaded through PHP's `auto_prepend_file`. The `Cache-Control: no-store` your browser sees is always added by Varnish and says nothing about caching; ignore it.
-2. **Toggle Varnish in the CloudPanel UI** (or press Save on the Vhost tab): the UI toggle is `enabled` in `/home/<user>/.varnish-cache/settings.json`, and switching it also makes CloudPanel regenerate the vhost and add `auto_prepend_file` to `PHP_VALUE`. The toggle of the "CLP Varnish Cache" WordPress plugin only changes `settings.json` and does not update the vhost. (`site.varnish_cache` in the CloudPanel database is a default set when a WordPress site is created, usually 1; it does not mean the UI toggle is on.)
+2. **Toggle Varnish with `clp site <domain> -varnish=on|off`** (or in the CloudPanel UI, or by pressing Save on the Vhost tab): the UI toggle is `enabled` in `/home/<user>/.varnish-cache/settings.json`, and switching it also makes CloudPanel regenerate the vhost and add `auto_prepend_file` to `PHP_VALUE`. The toggle of the "CLP Varnish Cache" WordPress plugin only changes `settings.json` and does not update the vhost. (`site.varnish_cache` in the CloudPanel database is a default set when a WordPress site is created, usually 1; it does not mean the UI toggle is on.)
 3. **When optimizing the Wordfence firewall, choose "Include", not "Override", and enable Varnish before the Wordfence optimization**: Wordfence writes a `.user.ini` that switches to its own `wordfence-waf.php`, which takes precedence over the vhost, so `wordfence-waf.php` must include `controller.php`. If the order was reversed or Override was chosen, run `clp site <domain> -varnish=fix`.
 4. **Changes to `.user.ini` take up to 5 minutes** (PHP's `user_ini.cache_ttl`). `-varnish=fix` never edits `.user.ini`; its changes to the vhost and `wordfence-waf.php` take effect immediately.
-5. **The front end must send requests to Varnish**: in the 80/443 server block, `location /` must be `proxy_pass http://127.0.0.1:6081;` (the `server` in `settings.json`). CloudPanel writes it only when the vhost is generated; if Varnish was switched on later (for example with the WordPress plugin), it stays at `8080`, requests go straight to PHP, and nothing is cached even though everything else looks right. The `front` column of `-varnish=status` shows the port. When it is not the Varnish port, the result asks you to open the site's Vhost tab in CloudPanel and press Save; `-varnish=fix` does not change it. (The `wp-admin` location always uses `8080`; that is normal.)
+5. **The front end must send requests to Varnish**: in the 80/443 server block, `location /` must be `proxy_pass http://127.0.0.1:6081;` (the `server` in `settings.json`). CloudPanel writes it only when the vhost is generated; if Varnish was switched on later (for example with the WordPress plugin), it stays at `8080`, requests go straight to PHP, and nothing is cached even though everything else looks right. The `front` column of `-varnish=status` shows the port. When it is not the Varnish port, the result asks you to run `clp site <domain> -varnish=on`; `-varnish=fix` does not change it. (The `wp-admin` location always uses `8080`; that is normal.)
 6. **Wordfence warns that `.user.ini` may be publicly readable**: the Nginx security rules of `clp server -harden` already block `.user.ini` (in `/etc/nginx/clp-security.conf`, loaded from `/etc/nginx/global_settings`). Not available on Ubuntu 22.04 (see System Requirements & Compatibility).
 
 **What `-varnish=fix` does**
@@ -718,7 +735,7 @@ rc=0; out=$(clp site -varnish=status -check) || rc=$?
 - vhost: adds `auto_prepend_file=/home/<user>/.varnish-cache/controller.php;` right after `upload_max_filesize=…;` in the `PHP_VALUE` of the 8080 block, at the same place and in the same form as CloudPanel; restored if `nginx -t` fails.
 - `wordfence-waf.php`: if `.user.ini` points to it and it does not include `controller.php`, adds a block in the same format as Wordfence's "Include" option, checked with `php -l`, keeping the file's owner and permissions.
 - Backups go to `/root/.clp/varnish-backup/<time>/<domain>/`; after the fix, caching is checked again.
-- **Left alone** (only reported): a front end that bypasses Varnish (press Save on the Vhost tab, then run it again; when saving would not help, e.g. a vhost template without `{{varnish_proxy_pass}}`, the result says to check manually), Varnish disabled (the UI toggle is off, i.e. `enabled` is false in `settings.json`), `varnish_cache` is 0 in the database (CloudPanel would drop the line again when it regenerates the vhost; shown separately), `.user.ini` pointing to another file, a vhost that already has another `auto_prepend_file`, and sites where the cause is unknown.
+- **Left alone** (only reported): a front end that bypasses Varnish (run `-varnish=on`, then run it again; when saving would not help, e.g. a vhost template without `{{varnish_proxy_pass}}`, the result says to check manually), Varnish disabled (the UI toggle is off, i.e. `enabled` is false in `settings.json`), `varnish_cache` is 0 in the database (CloudPanel would drop the line again when it regenerates the vhost; shown separately), `.user.ini` pointing to another file, a vhost that already has another `auto_prepend_file`, and sites where the cause is unknown.
 
 **Checking it yourself**:
 
@@ -1245,6 +1262,8 @@ sudo clp httpauth example.com -list
 #### ② WordPress Admin Protection (`-wp-admin`)
 
 Enforce HTTP Auth on `/wp-admin/` and `wp-login.php` to prevent automated brute-force attempts:
+
+`/wp-admin/admin-ajax.php` is the one exception and does not ask for a password, so front-end features that call it for visitors (contact forms, shopping carts, live search and so on) keep working. Everything else under `/wp-admin/`, and `wp-login.php`, still requires the password. The exception applies only to protection written in the nginx hook file (see Site Management ⑪); with `-path=/` (whole site) `admin-ajax.php` still requires the password. A site that already had `-wp-admin` turned on keeps the old rule until you run `sudo clp httpauth <domain> -wp-admin` once more.
 
 Enable admin protection:
 

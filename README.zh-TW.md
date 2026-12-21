@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.4.1 (建置時間 2026-11-22 08:39:11)`
+輸出範例：`CLP Helper v1.5.0 (建置時間 2026-12-21 18:13:45)`
 
 查看全域功能說明選單：
 
@@ -662,7 +662,24 @@ sudo clp site -cf-only=off -all
 - **不要與 IP 白名單同時使用**：同一網站有 Basic Auth 的 IP 白名單時（clp 的 `httpauth -whitelist`，或 CloudPanel 後台 Basic Auth 的 Whitelisted IPs），nginx 會把白名單（`satisfy any`）與 Cloudflare 允許清單合在一起判斷：經 Cloudflare 的訪客一律要密碼（主機看到的是 Cloudflare 的 IP，白名單比對不到）；直連主機的人只要密碼正確或 IP 在白名單內就能進入。CloudPanel 內建的 Basic Auth 與仍寫在 vhost 中的舊格式 clp httpauth 防護也是如此。兩者同時設定時 clp 會警告；需要只允許 Cloudflare 時，請清除白名單。放在 nginx hook 檔（⑪）中的 clp httpauth 防護不使用 `satisfy any`：直連一律被擋，白名單只對 nginx 看到的位址免輸入密碼。
 - **防火牆檢查**：這個設定不涵蓋 8080（nginx 後端）與 6081（Varnish）埠。UFW 未啟用或開放了這兩個埠時，clp 會顯示警告。
 
-#### ⑨ Varnish 快取沒有作用？(`clp site <domain> -varnish=status|fix`)
+#### ⑨ Varnish 開關與快取沒有作用？(`clp site <domain> -varnish=on|off|status|fix`)
+
+**開啟或關閉 Varnish**（與 CloudPanel 後台 Varnish Cache 分頁的開關相同，但不必開後台，也不會整份重產 vhost）：
+
+```bash
+sudo clp site example.com -varnish=on  -dry-run   # 只顯示會改什麼
+sudo clp site example.com -varnish=on
+sudo clp site example.com -varnish=off
+sudo clp site -varnish=off -all -dry-run [-exclude="test."]   # 不允許 -varnish=on -all
+```
+
+- 只改 `/home/<user>/.varnish-cache/settings.json` 的 `enabled`，以及 vhost 的兩處（前端 `location /` 的 `proxy_pass`、8080 區塊 `PHP_VALUE` 中 `auto_prepend_file` 那一行）；vhost 的其他內容（包括 httpauth、nginx hooks）都不動。不改 CloudPanel 資料庫；停用中的網站維持停用（只修改 `sites-available` 的檔案）。
+- 會先檢查，有問題就不做任何修改：網站必須是 PHP 網站，且 CloudPanel 資料庫的 `varnish_cache` 為 1（有 `.varnish-cache` 資料夾）；vhost 結構要符合預期；`settings.json` 必須是擁有者為網站使用者的有效 JSON 物件，`server` 要是 `127.0.0.1:<埠號>` 或 `[::1]:<埠號>`；`controller.php` 要存在；`on` 時 Varnish 還要有在監聽，否則網站會回 502。`off` 在 Varnish 或 `server` 有問題時也能執行。
+- WooCommerce 網站：`settings.json` 缺少排除規則（`excludes` 的 `^/wc-api`、`^/wp-json/wc/store`、`^/wp-admin`、`^/wp-cron.php`，`excludedParams` 的 `wc-api`、`wc-ajax`、`add-to-cart`）時，`on` 會停下來；要照樣執行請加 `-force`。
+- 備份在 `/root/.clp/varnish-backup/<時間>-<網域>.<隨機字元>/`；開啟時任何一步失敗都會還原 `settings.json` 與 vhost；關閉時若 vhost 已改好才寫 `settings.json` 失敗，不會把 vhost 改回去（流量已不經過 Varnish），再執行一次 `-varnish=off` 即可補齊。`-all` 的備份在 `<時間>-batch-off.<隨機字元>/<網域>/`。開啟與關閉都會清除該網站在 Varnish 中的快取頁面（`varnishadm ban`），開啟後會確認 Varnish 有回應。單一網站不會要求確認；`-all` 會先列出網站再詢問（`-y` 可跳過）。
+- CloudPanel 後台的事件紀錄不會記錄這些變更（clp 不會寫入 CloudPanel 資料庫）。
+
+**診斷與修正快取**
 
 CloudPanel 後台顯示 Varnish 已開啟，但網站可能完全沒有被快取，每個請求都還是執行 PHP，流量一大就會把記憶體吃光。可以用下面的指令檢查與修正。
 
@@ -715,10 +732,10 @@ rc=0; out=$(clp site -varnish=status -check) || rc=$?
 **為什麼會沒有快取**
 
 1. **Varnish 只快取 PHP 送出 `Cache-Control` 的頁面**：這些標頭由 `/home/<user>/.varnish-cache/controller.php` 送出，它必須透過 PHP 的 `auto_prepend_file` 載入。瀏覽器看到的 `Cache-Control: no-store` 是 Varnish 固定加上的，與是否快取無關，判斷時不要看它。
-2. **開關要在 CloudPanel 後台切換**（或在 Vhost 分頁按 Save）：後台的 Varnish 開關對應 `/home/<user>/.varnish-cache/settings.json` 的 `enabled`，切換時 CloudPanel 也會重新產生 vhost，在 `PHP_VALUE` 加上 `auto_prepend_file`。WordPress 後台「CLP Varnish Cache」外掛的開關只改 `settings.json`，不會更新 vhost。（CloudPanel 資料庫的 `site.varnish_cache` 是建立 WordPress 網站時的預設值，通常都是 1，不代表後台開關是開的。）
+2. **開關用 `clp site <domain> -varnish=on|off` 切換**（也可以在 CloudPanel 後台切換，或在 Vhost 分頁按 Save）：後台的 Varnish 開關對應 `/home/<user>/.varnish-cache/settings.json` 的 `enabled`，切換時 CloudPanel 也會重新產生 vhost，在 `PHP_VALUE` 加上 `auto_prepend_file`。WordPress 後台「CLP Varnish Cache」外掛的開關只改 `settings.json`，不會更新 vhost。（CloudPanel 資料庫的 `site.varnish_cache` 是建立 WordPress 網站時的預設值，通常都是 1，不代表後台開關是開的。）
 3. **Wordfence 防火牆最佳化時要選「Include」，不要選「Override」，而且要先開 Varnish、再做 Wordfence 最佳化**：Wordfence 會建立 `.user.ini` 改用自己的 `wordfence-waf.php`，它的優先順序比 vhost 高，所以 `wordfence-waf.php` 必須 include `controller.php`。順序相反或選了 Override 時，用 `clp site <domain> -varnish=fix` 補上。
 4. **`.user.ini` 修改後最多 5 分鐘才生效**（PHP 的 `user_ini.cache_ttl`）。`-varnish=fix` 不會修改 `.user.ini`，修改的 vhost 與 `wordfence-waf.php` 都會立即生效。
-5. **前端要把請求轉給 Varnish**：80／443 server block 的 `location /` 必須是 `proxy_pass http://127.0.0.1:6081;`（`settings.json` 的 `server`）。CloudPanel 只在產生 vhost 時寫入；如果 Varnish 是之後才開啟的（例如用 WordPress 外掛開啟），這一行會維持 `8080`，請求直接交給 PHP，其他項目看起來都正常卻完全沒有快取。`-varnish=status` 的 `front` 欄位會顯示埠號；不是 Varnish 的埠號時，結論會請你在 CloudPanel 後台開啟該網站的 Vhost 分頁並按儲存，`-varnish=fix` 不會修改這一行。（`wp-admin` 那一段固定是 `8080`，這是正常的。）
+5. **前端要把請求轉給 Varnish**：80／443 server block 的 `location /` 必須是 `proxy_pass http://127.0.0.1:6081;`（`settings.json` 的 `server`）。CloudPanel 只在產生 vhost 時寫入；如果 Varnish 是之後才開啟的（例如用 WordPress 外掛開啟），這一行會維持 `8080`，請求直接交給 PHP，其他項目看起來都正常卻完全沒有快取。`-varnish=status` 的 `front` 欄位會顯示埠號；不是 Varnish 的埠號時，結論會請你執行 `clp site <domain> -varnish=on`，`-varnish=fix` 不會修改這一行。（`wp-admin` 那一段固定是 `8080`，這是正常的。）
 6. **Wordfence 提醒 `.user.ini` 可能被公開讀取**：`clp server -harden` 的 Nginx 安全規則已經擋下 `.user.ini`（規則在 `/etc/nginx/clp-security.conf`，由 `/etc/nginx/global_settings` 載入）。Ubuntu 22.04 不適用（見「系統需求與相容性」）。
 
 **`-varnish=fix` 做什麼**
@@ -726,7 +743,7 @@ rc=0; out=$(clp site -varnish=status -check) || rc=$?
 - vhost：在 8080 區塊的 `PHP_VALUE` 中，於 `upload_max_filesize=…;` 之後加上 `auto_prepend_file=/home/<user>/.varnish-cache/controller.php;`，位置與內容和 CloudPanel 產生的相同；`nginx -t` 失敗會還原。
 - `wordfence-waf.php`：`.user.ini` 指向它、而它沒有 include `controller.php` 時，加上與 Wordfence「Include」相同格式的區塊；會先以 `php -l` 檢查，並保留檔案的擁有者與權限。
 - 修改前會備份到 `/root/.clp/varnish-backup/<時間>/<網域>/`；修改後重新檢查是否已有快取。
-- **不處理**：前端沒有經過 Varnish（請在後台 Vhost 分頁按儲存後再執行一次；後台儲存也無法修正時，例如 vhost 範本沒有 `{{varnish_proxy_pass}}`，結論會請你手動檢查）、Varnish 未開啟（後台開關關閉，也就是 `settings.json` 的 `enabled` 為 false）、資料庫的 `varnish_cache` 為 0（CloudPanel 重新產生 vhost 時不會加上那一行，修了也會被蓋掉；檢查結果中另外標示）、`.user.ini` 指向其他檔案、vhost 已有其他 `auto_prepend_file`、原因不明的網站；這些只會在檢查結果中列出。
+- **不處理**：前端沒有經過 Varnish（請先執行 `-varnish=on`，再執行一次；`-varnish=on` 也無法處理時，例如 vhost 範本沒有 `{{varnish_proxy_pass}}`，結論會請你手動檢查）、Varnish 未開啟（後台開關關閉，也就是 `settings.json` 的 `enabled` 為 false）、資料庫的 `varnish_cache` 為 0（CloudPanel 重新產生 vhost 時不會加上那一行，修了也會被蓋掉；檢查結果中另外標示）、`.user.ini` 指向其他檔案、vhost 已有其他 `auto_prepend_file`、原因不明的網站；這些只會在檢查結果中列出。
 
 **自己檢查**：
 
@@ -1253,6 +1270,8 @@ sudo clp httpauth example.com -list
 #### ② WordPress 後台保護 (`-wp-admin`)
 
 針對 `/wp-admin/` 與 `wp-login.php` 加上 HTTP 認證，阻擋暴力破解的機器人：
+
+`/wp-admin/admin-ajax.php` 是唯一的例外，不需要密碼，前台會呼叫它的功能（聯絡表單、購物車、即時搜尋等）才能正常運作；`/wp-admin/` 底下的其他網址與 `wp-login.php` 仍然需要密碼。這個例外只適用於寫在 nginx hook 檔中的防護（見網站管理 ⑪）；同時開啟 `-path=/`（全站）時，`admin-ajax.php` 仍需密碼。已經開啟 `-wp-admin` 的網站會繼續使用舊規則，需要再執行一次 `sudo clp httpauth <網域> -wp-admin` 才會套用。
 
 開啟後台防護：
 
