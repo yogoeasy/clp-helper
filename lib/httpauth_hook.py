@@ -5,16 +5,21 @@ CLP Helper - httpauth nginx hook files (used by lib/httpauth.sh and lib/nginx_ho
 The protection of a site lives in clp's own files, included from the site's vhost through the clp
 hook lines (vhost_tpl.py hooks-add), so CloudPanel regenerating the vhost no longer removes it:
   /etc/nginx/clp-helper/sites/<domain>/httpauth.conf       server level: state, auth_basic with a variable
-  /etc/nginx/clp-helper/sites/<domain>/http/httpauth.conf  http level: geo of the IP whitelist (only if any)
+  /etc/nginx/clp-helper/sites/<domain>/http/httpauth.conf  http level: geo of the IP whitelist and map of the
+                                                           excluded paths (only if any)
 No location is defined and "satisfy any" is not used: deny-all locations and CloudPanel's blocked IPs
 stay denied for whitelisted IPs and for users with a password.
 
 Usage:
-  httpauth_hook.py state <file>       protections recorded in a hook file, one per line: "wpadmin", "path <p>"
+  httpauth_hook.py state <file>       protections recorded in a hook file, one per line: "wpadmin", "path <p>",
+                                      "exclude <p>"
   httpauth_hook.py render --domain D --htpasswd F [--whitelist W] --out DIR
                                       (stdin: protections, one per line) writes DIR/server.conf and,
-                                      when the whitelist has valid entries, DIR/http.conf; invalid
-                                      whitelist entries are printed as "INVALID\\t<entry>"
+                                      when the whitelist has valid entries or there are excluded paths,
+                                      DIR/http.conf; invalid whitelist entries are printed as
+                                      "INVALID\\t<entry>"
+  httpauth_hook.py parse-exclude <v>  value of -exclude=: prints "NONE" or one path per line; on invalid input
+                                      prints "ERR\\t<code>\\t<item>" and exits 2
   httpauth_hook.py check-path <path>  exit 0 when the path can be protected
   httpauth_hook.py basic-auth --db DB --domain D
                                       1 when CloudPanel's own Basic Auth is active for the site, else 0
@@ -60,9 +65,46 @@ def path_regex(p):
     return '^' + ''.join('\\' + c if c in PCRE_META else c for c in p)
 
 
+def valid_exclude(p):
+    # 逗號是清單分隔字元；"/" 等於關閉整個防護
+    return valid_path(p) and ',' not in p and p != '/'
+
+
+def parse_exclude(value):
+    """value of -exclude= -> (list of paths, or None for "none"; error code or ''; offending item)"""
+    # "true" 是沒有給值的 -exclude（parse_arguments）
+    if value == 'true' or not value.strip():
+        return [], 'empty', ''
+    items = [v.strip() for v in value.split(',')]
+    if any(not v for v in items):
+        return [], 'emptyitem', ''
+    for v in items:
+        if v.lower() in ('off', 'clear'):
+            return [], 'keyword', v
+    if any(v.lower() == 'none' for v in items):
+        if len(items) > 1:
+            return [], 'nonemix', ''
+        return None, '', ''
+    paths = []
+    for item in items:
+        p = item if item.startswith('/') else '/' + item
+        if p == '/':
+            return [], 'root', item
+        try:
+            p.encode('utf-8')
+        except UnicodeEncodeError:
+            return [], 'invalid', item
+        if not valid_exclude(p):
+            return [], 'invalid', item
+        if p not in paths:
+            paths.append(p)
+    return paths, '', ''
+
+
 def parse_state(lines):
     wpadmin = False
     paths = set()
+    excludes = set()
     for raw in lines:
         line = raw.strip()
         if not line:
@@ -74,9 +116,14 @@ def parse_state(lines):
             if not valid_path(p):
                 fail("invalid path: %s" % p, 2)
             paths.add(p)
+        elif line.startswith('exclude '):
+            p = line[8:].strip()
+            if not valid_exclude(p):
+                fail("invalid excluded path: %s" % p, 2)
+            excludes.add(p)
         else:
             fail("invalid state line: %s" % line, 2)
-    return wpadmin, sorted(paths)
+    return wpadmin, sorted(paths), sorted(excludes)
 
 
 def read_whitelist(path):
@@ -103,13 +150,15 @@ def read_whitelist(path):
     return valid, invalid
 
 
-def render_server(domain, htpasswd, wpadmin, paths, has_wl):
+def render_server(domain, htpasswd, wpadmin, paths, has_wl, excludes=()):
     v = '$clp_ha_' + var_id(domain)
     out = ['# Managed by CLP Helper (clp httpauth %s). Do not edit: this file is rewritten.' % domain]
     if wpadmin:
         out.append(STATE_PREFIX + 'wpadmin')
     for p in paths:
         out.append(STATE_PREFIX + 'path ' + p)
+    for p in excludes:
+        out.append(STATE_PREFIX + 'exclude ' + p)
     out.append('set %s off;' % v)
     if '/' in paths:
         out.append('set %s "%s";' % (v, REALM_PATH))
@@ -118,6 +167,10 @@ def render_server(domain, htpasswd, wpadmin, paths, has_wl):
     for p in paths:
         if p != '/':
             out += ['if ($uri ~ "%s") {' % path_regex(p), '  set %s "%s";' % (v, REALM_PATH), '}']
+    # map 在 http.conf：try_files 內部轉址到 /index.php 時會重跑 server 層的 rewrite 指令，
+    # map 在同一個請求只算一次，保留原本網址的結果（直接 if ($uri ...) 會變回要密碼）
+    if excludes:
+        out += ['if ($clp_haex_%s) {' % var_id(domain), '  set %s off;' % v, '}']
     if has_wl:
         out += ['if ($clp_hawl_%s) {' % var_id(domain), '  set %s off;' % v, '}']
     out.append('auth_basic %s;' % v)
@@ -125,11 +178,16 @@ def render_server(domain, htpasswd, wpadmin, paths, has_wl):
     return '\n'.join(out) + '\n'
 
 
-def render_http(domain, ips):
-    out = ['# Managed by CLP Helper (clp httpauth %s). Do not edit: this file is rewritten.' % domain,
-           'geo $clp_hawl_%s {' % var_id(domain), '  default 0;']
-    out += ['  %s 1;' % ip for ip in ips]
-    out.append('}')
+def render_http(domain, ips, excludes=()):
+    out = ['# Managed by CLP Helper (clp httpauth %s). Do not edit: this file is rewritten.' % domain]
+    if ips:
+        out += ['geo $clp_hawl_%s {' % var_id(domain), '  default 0;']
+        out += ['  %s 1;' % ip for ip in ips]
+        out.append('}')
+    if excludes:
+        out += ['map $uri $clp_haex_%s {' % var_id(domain), '  default 0;']
+        out += ['  "~%s" 1;' % path_regex(p) for p in excludes]
+        out.append('}')
     return '\n'.join(out) + '\n'
 
 
@@ -153,15 +211,23 @@ def cmd_render(domain, htpasswd, whitelist, out_dir):
         fail("invalid domain", 2)
     if not htpasswd.startswith('/') or FILE_BAD_RE.search(htpasswd):
         fail("invalid htpasswd path", 2)
-    wpadmin, paths = parse_state(sys.stdin)
+    wpadmin, paths, excludes = parse_state(sys.stdin)
     if not wpadmin and not paths:
         fail("nothing to protect", 2)
     ips, invalid = read_whitelist(whitelist)
     for v in invalid:
         print("INVALID\t%s" % v)
-    write_file(os.path.join(out_dir, 'server.conf'), render_server(domain, htpasswd, wpadmin, paths, bool(ips)))
-    if ips:
-        write_file(os.path.join(out_dir, 'http.conf'), render_http(domain, ips))
+    write_file(os.path.join(out_dir, 'server.conf'), render_server(domain, htpasswd, wpadmin, paths, bool(ips), excludes))
+    if ips or excludes:
+        write_file(os.path.join(out_dir, 'http.conf'), render_http(domain, ips, excludes))
+
+
+def cmd_parse_exclude(value):
+    paths, code, item = parse_exclude(value)
+    if code:
+        print("ERR\t%s\t%s" % (code, ''.join(c if c.isprintable() else '?' for c in item)))
+        sys.exit(2)
+    print('NONE' if paths is None else '\n'.join(paths))
 
 
 def cmd_basic_auth(db, domain):
@@ -183,6 +249,8 @@ def main(argv):
         return cmd_state(rest[0])
     if cmd == 'check-path' and len(rest) == 1:
         sys.exit(0 if valid_path(rest[0]) else 2)
+    if cmd == 'parse-exclude' and len(rest) == 1:
+        return cmd_parse_exclude(rest[0])
     args = {}
     i = 0
     while i < len(rest):

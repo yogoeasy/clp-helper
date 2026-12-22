@@ -249,7 +249,7 @@ httpauth_hook_file() {
   echo "$(nh_site_dir "$1")/httpauth.conf"
 }
 
-# httpauth_protect_state <domain>：目前的防護，每行一項：wpadmin、path <路徑>
+# httpauth_protect_state <domain>：目前的防護，每行一項：wpadmin、path <路徑>、exclude <路徑>（不需要密碼）
 #   有 hook 檔時以它為準，沒有時讀 vhost 中舊格式的區塊
 httpauth_protect_state() {
   local domain="$1" f vhost
@@ -266,7 +266,7 @@ httpauth_protect_state() {
   return 0
 }
 
-# httpauth_hook_render <domain> <dir>（stdin：防護清單）：產生 <dir>/server.conf 與（有白名單時）<dir>/http.conf
+# httpauth_hook_render <domain> <dir>（stdin：防護清單）：產生 <dir>/server.conf 與（有白名單或排除路徑時）<dir>/http.conf
 httpauth_hook_render() {
   local domain="$1" dir="$2" out="" line rc=0
   out=$(python3 -I "$HTTPAUTH_HOOK_PY" render --domain "$domain" \
@@ -306,7 +306,8 @@ httpauth_cp_basic_auth_check() {
   return 0
 }
 
-# httpauth_hook_apply <domain> <wpadmin-on|wpadmin-off|path-on|path-off|clear-paths|refresh> [<path>]
+# httpauth_hook_apply <domain> <wpadmin-on|wpadmin-off|path-on|path-off|clear-paths|refresh|exclude-set|exclude-clear>
+#     [<path> | exclude-set 的路徑清單（每行一個）]
 #   依新的防護清單重新產生 hook 檔，nginx -t 失敗時還原；回傳 0 成功、1 失敗（已還原）、2 已寫入但 reload 失敗
 httpauth_hook_apply() {
   local domain="$1" op="$2" arg="${3:-}"
@@ -322,9 +323,16 @@ httpauth_hook_apply() {
     path-off) new=$(grep -vxF "path ${arg}" <<< "$cur" || true) ;;
     clear-paths) new=$(grep -vE '^path /.+' <<< "$cur" || true) ;;  # 全站（path /）不在 -delete-all 的範圍
     refresh) new="$cur" ;;
+    exclude-set) new=$(grep -v '^exclude ' <<< "$cur" || true; sed -n 's/^\(..*\)$/exclude \1/p' <<< "$arg") ;;
+    exclude-clear) new=$(grep -v '^exclude ' <<< "$cur" || true) ;;
     *) return 1 ;;
   esac
   new=$(sed '/^[[:space:]]*$/d' <<< "$new" | sort -u)
+  # 沒有任何防護時排除清單也一併清除（hook 檔移除）；exclude-set 則不可什麼都沒做卻回報成功
+  if ! grep -qE '^(wpadmin$|path )' <<< "$new"; then
+    [[ "$op" != "exclude-set" ]] || return 1
+    new=""
+  fi
 
   tmpd=$(mktemp -d) || return 1
   chmod 755 "$tmpd"
@@ -696,6 +704,18 @@ httpauth_list_protected() {
     echo -e "$(_t "HTTPAUTH_LIST_PROTECTED_8" "${C_DIM}" "${C_NC}")"
   fi
 
+  # 排除路徑（不需要密碼）
+  echo -e "$(_t "HTTPAUTH_LIST_EXCLUDE_1")"
+  local found_excludes=0
+  while read -r kind arg; do
+    [[ "$kind" == "exclude" ]] || continue
+    printf '  - %b%s%b\n' "$C_CYAN" "$arg" "$C_NC"
+    found_excludes=1
+  done <<< "$state"
+  if [[ "$found_excludes" -eq 0 ]]; then
+    echo -e "$(_t "HTTPAUTH_LIST_EXCLUDE_2" "${C_DIM}" "${C_NC}")"
+  fi
+
   # 4. 檢查 IP 白名單
   echo -e "$(_t "HTTPAUTH_LIST_PROTECTED_9")"
   if [[ -f "$wl_file" && -s "$wl_file" ]]; then
@@ -942,6 +962,74 @@ httpauth_set_path() {
       return 1
     fi
   fi
+}
+
+# ------------------------------------------------------------------------------
+# 6b. Excluded Paths (-exclude=<prefix>[,<prefix>...] | none)
+# ------------------------------------------------------------------------------
+# httpauth_parse_exclude <value>：stdout 為 NONE 或正規化後的路徑（每行一個）；不合法時報錯（到 stderr）回傳 1
+httpauth_parse_exclude() {
+  local out="" rc=0 code="" item=""
+  out=$(python3 -I "$HTTPAUTH_HOOK_PY" parse-exclude "$1") || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  IFS=$'\t' read -r _ code item <<< "$out" || true
+  case "$code" in
+    empty) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_EMPTY")" ;;
+    emptyitem) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_EMPTY_ITEM")" ;;
+    keyword) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_KEYWORD" "$item")" ;;
+    nonemix) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_NONE_MIXED")" ;;
+    root) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_ROOT")" ;;
+    *) log_error >&2 "$(_t "HTTPAUTH_ERR_EXCLUDE_INVALID" "$item")" ;;
+  esac
+  return 1
+}
+
+# httpauth_check_exclude <domain> <NONE|路徑清單> <enabling 0|1>：任何變更之前確認排除可以套用
+#   enabling=1：同一指令會開啟 -path 或 -wp-admin
+httpauth_check_exclude() {
+  local domain="$1" list="$2" enabling="$3" state=""
+  [[ "$list" != "NONE" ]] || return 0
+  if [[ "$enabling" -eq 1 ]]; then
+    httpauth_hook_ready "$domain" || return 1
+    return 0
+  fi
+  state=$(httpauth_protect_state "$domain")
+  if grep -qE '^(wpadmin$|path )' <<< "$state"; then
+    [[ -f "$(httpauth_hook_file "$domain")" ]] && return 0
+    log_error "$(_t "HTTPAUTH_ERR_EXCLUDE_LEGACY" "$domain" "$domain")"
+    return 1
+  fi
+  log_error "$(_t "HTTPAUTH_ERR_EXCLUDE_NO_PROTECTION" "$domain")"
+  return 1
+}
+
+# httpauth_set_exclude <domain> <NONE|路徑清單>：整份取代排除清單；NONE 清除
+#   只用函式參數（site 指令也有 -exclude，不可讀全域選項）
+httpauth_set_exclude() {
+  local domain="$1" list="$2" p
+  if [[ "$list" == "NONE" ]]; then
+    if ! grep -q '^exclude ' <<< "$(httpauth_protect_state "$domain")"; then
+      log_info "$(_t "HTTPAUTH_EXCLUDE_NOTHING" "$domain")"
+      return 0
+    fi
+    httpauth_hook_apply "$domain" exclude-clear || return 1
+    log_success "$(_t "HTTPAUTH_EXCLUDE_CLEARED")"
+    return 0
+  fi
+  if ! grep -qE '^(wpadmin$|path )' <<< "$(httpauth_protect_state "$domain")" || \
+     [[ ! -f "$(httpauth_hook_file "$domain")" ]]; then
+    log_error "$(_t "HTTPAUTH_ERR_EXCLUDE_NO_PROTECTION" "$domain")"
+    return 1
+  fi
+  httpauth_hook_apply "$domain" exclude-set "$list" || return 1
+  log_success "$(_t "HTTPAUTH_EXCLUDE_SET")"
+  while IFS= read -r p; do
+    printf '  - %s\n' "$p"
+  done <<< "$list"
+  return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -1255,6 +1343,8 @@ httpauth_handler() {
     echo -e "  sudo clp httpauth example.com -path=/staging -off"
     echo -e "  sudo clp httpauth example.com -path=/ -off"
     echo -e "  sudo clp httpauth example.com -path -delete-all"
+    echo -e "  sudo clp httpauth example.com -exclude=/wp-json/mcp/"
+    echo -e "  sudo clp httpauth example.com -exclude=none"
     echo -e "  sudo clp httpauth example.com -whitelist=192.168.1.100"
     echo -e "  sudo clp httpauth example.com -whitelist=192.168.1.100 -delete"
     echo -e "  sudo clp httpauth example.com -whitelist=off"
@@ -1262,9 +1352,28 @@ httpauth_handler() {
     return 1
   fi
 
-  reject_extra_positionals raw_args "off|list|add|delete|del|wp-admin|wp_admin|path|whitelist|delete-all|delete_all|remove|set|replace|overwrite|y|yes" "$domain" "httpauth" || return 1
+  reject_extra_positionals raw_args "off|list|add|delete|del|wp-admin|wp_admin|path|exclude|whitelist|delete-all|delete_all|remove|set|replace|overwrite|y|yes" "$domain" "httpauth" || return 1
 
   require_site_exists "$domain" "$(_t "HTTPAUTH_HANDLER_3")" || return 1
+
+  # -exclude：在任何變更之前檢查值、衝突的選項，以及是否有防護可以套用
+  local exclude_list=""
+  if has_opt "exclude"; then
+    exclude_list=$(httpauth_parse_exclude "$(opt_get "exclude" "")") || return 1
+    local wp_opt enabling=0
+    wp_opt=$(opt_get "wp_admin" "$(opt_get "wp-admin" "")")
+    if has_opt "off" || has_opt "delete" || has_opt "del" || has_opt "remove" || \
+       has_opt "delete-all" || has_opt "delete_all" || [[ "$wp_opt" == "off" ]]; then
+      log_error "$(_t "HTTPAUTH_ERR_EXCLUDE_CONFLICT")"
+      return 1
+    fi
+    if has_opt "wp_admin" || has_opt "wp-admin"; then
+      enabling=1
+    elif has_opt "path" && [[ -n "$(opt_get "path" "")" && "$(opt_get "path" "")" != "true" ]]; then
+      enabling=1
+    fi
+    httpauth_check_exclude "$domain" "$exclude_list" "$enabling" || return 1
+  fi
 
   # 會寫入 IP 白名單、且 nginx.conf 的 set_real_ip_from 0.0.0.0/0 仍生效時，結束前要詢問是否註解掉；
   # 非 TTY 又沒有 -y 時在任何修改之前報錯
@@ -1374,6 +1483,14 @@ httpauth_handler() {
       httpauth_set_path "$domain" "$path_val" "off"
     else
       httpauth_set_path "$domain" "$path_val" "on"
+    fi
+  fi
+
+  # 處理 -exclude：在 -wp-admin、-path 之後套用；前面的步驟失敗時不套用
+  if has_opt "exclude"; then
+    action_performed=1
+    if [[ "$skip_rest" -eq 0 && "$handler_rc" -eq 0 ]]; then
+      httpauth_set_exclude "$domain" "$exclude_list" || handler_rc=$?
     fi
   fi
 

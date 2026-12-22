@@ -3294,12 +3294,16 @@ site_clone_offer_protection() {
     wl_list=$(grep -v '^[[:space:]]*\(#\|$\)' "$(httpauth_get_whitelist_file "$src")" | tr -d ' \t\r' | paste -sd, - || true)
     [[ -n "$wl_list" ]] && cmds+=("clp httpauth ${dst} -whitelist=${wl_list}")
   fi
+  local exclude_csv=""
   while read -r kind arg; do
     case "$kind" in
       wpadmin) cmds+=("clp httpauth ${dst} -wp-admin") ;;
       path) cmds+=("clp httpauth ${dst} -path=${arg}") ;;
+      exclude) exclude_csv="${exclude_csv:+${exclude_csv},}${arg}" ;;
     esac
   done <<< "$state"
+  # 排除要在防護之後
+  [[ -n "$exclude_csv" ]] && cmds+=("clp httpauth ${dst} -exclude=${exclude_csv}")
   [[ "$has_cf" -eq 1 ]] && cmds+=("clp site ${dst} -cf-only")
 
   echo ""
@@ -3310,6 +3314,12 @@ site_clone_offer_protection() {
 
   if clp_auto_yes || [[ ! -t 0 ]] || ! prompt_confirm "$(_t "SITE_CLONE_PROTECT_PROMPT" "$dst")" "n"; then
     log_info "$(_t "SITE_CLONE_PROTECT_SKIPPED")"
+    return 0
+  fi
+
+  # 來源有排除路徑時，新網站要能用 nginx hook 才套用：在任何寫入之前確認，避免只套用一半
+  if [[ -n "$exclude_csv" ]] && ! httpauth_hook_ready "$dst"; then
+    log_warn "$(_t "SITE_CLONE_PROTECT_EXCLUDE_NOT_READY")"
     return 0
   fi
 
@@ -6641,7 +6651,7 @@ vhost_httpauth_state() {
 
 # vhost_httpauth_reapply <domain> <state_file>：CloudPanel 重新產生 vhost 後，重新套用 clp 的 httpauth 防護
 vhost_httpauth_reapply() {
-  local domain="$1" state_file="$2" kind arg
+  local domain="$1" state_file="$2" kind arg excludes=""
   [[ -s "$state_file" ]] || return 0
   if ! declare -F httpauth_set_path >/dev/null; then
     # shellcheck source=/dev/null
@@ -6653,8 +6663,11 @@ vhost_httpauth_reapply() {
     case "$kind" in
       wpadmin) httpauth_set_wp_admin "$domain" on || return 1 ;;
       path) httpauth_set_path "$domain" "$arg" on || return 1 ;;
+      exclude) excludes="${excludes:+${excludes}$'\n'}${arg}" ;;
     esac
   done < "$state_file"
+  # 排除路徑在所有防護之後套用
+  [[ -z "$excludes" ]] || httpauth_set_exclude "$domain" "$excludes" || return 1
 }
 
 # vhost_restore <domain> <backup_dir>：還原資料庫中的範本與 vhost 檔，nginx -t 後 reload

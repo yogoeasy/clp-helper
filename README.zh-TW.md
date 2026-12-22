@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.5.0 (建置時間 2026-12-21 18:13:45)`
+輸出範例：`CLP Helper v1.5.1 (建置時間 2026-12-22 10:40:33)`
 
 查看全域功能說明選單：
 
@@ -191,7 +191,7 @@ sudo clp <module> [target_domain] [options...]
 | **`server`** | 主機維運與安全加固 | `(無參數狀態檢查)`, `install`, `-harden`, `-ufw`, `-ssh`, `-fail2ban`, `-clean` |
 | **`backup`** | 網站與資料庫備份 | `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-expire=<Nd>` |
 | **`restore`** | 備份還原作業 | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}` |
-| **`httpauth`** | HTTP 認證與存取防護 | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-whitelist` |
+| **`httpauth`** | HTTP 認證與存取防護 | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-exclude`, `-whitelist` |
 | **`php-pm`** | PHP-FPM 行程池調校 | `<domain>`, `-all`, `-status`, `-fix`, `-max-children=`, `-idle-timeout=`, `-max-requests=` |
 | **`config`** | 全域偏好設定與金鑰管理 | `-set <key>=<val>`, `-get <key>`, `-list`, `-unset <key>` |
 
@@ -1239,7 +1239,7 @@ sudo clp restore example.com -to=google -file=example.com-archive-20261001_03000
 
 針對網站提供密碼防護與存取控制，密碼檔放在網站使用者的家目錄（`/home/<user>/.htpasswd`），不在網站根目錄中。
 
-**需要先啟用 nginx hooks**（`sudo clp server -nginx-hooks=on`，見網站管理 ⑪）：防護放在 `/etc/nginx/clp-helper/sites/<網域>/httpauth.conf`（IP 白名單在 `http/httpauth.conf`），在 CloudPanel 後台儲存 vhost 不會再讓防護消失。舊版寫在 vhost 中的防護仍可列出與關閉；`-nginx-hooks` 會把它移到 hook 檔。
+**需要先啟用 nginx hooks**（`sudo clp server -nginx-hooks=on`，見網站管理 ⑪）：防護放在 `/etc/nginx/clp-helper/sites/<網域>/httpauth.conf`（IP 白名單與排除路徑在 `http/httpauth.conf`），在 CloudPanel 後台儲存 vhost 不會再讓防護消失。舊版寫在 vhost 中的防護仍可列出與關閉；`-nginx-hooks` 會把它移到 hook 檔。
 
 - 不使用 `satisfy any`：被拒絕的位置（`.git`、`xmlrpc.php`）與在 CloudPanel 封鎖的 IP，對白名單 IP 與知道密碼的人都維持拒絕。
 - 路徑防護只加上密碼；路徑底下的請求仍由網站原本的 location 處理（靜態檔、wp-admin、被拒絕的位置）。
@@ -1305,7 +1305,25 @@ sudo clp httpauth example.com -path=/ -off
 sudo clp httpauth example.com -path=/staging
 ```
 
-#### ④ IP / 網段免密碼白名單 (`-whitelist`)
+#### ④ 不需要密碼的路徑 (`-exclude`)
+
+路徑以指定前綴開頭的請求不需要密碼（例如用應用程式密碼認證的 WordPress 端點：它與 Basic Auth 用同一個 `Authorization` 標頭）。對 `-path` 與 `-wp-admin` 都有效，需要放在 nginx hook 檔中的防護。
+
+```bash
+sudo clp httpauth example.com -exclude=/wp-json/mcp/,/wp-json/other/
+```
+
+清單會**整份取代**原本的清單。清除全部：
+
+```bash
+sudo clp httpauth example.com -exclude=none
+```
+
+- 比對方式是正規化路徑的**前綴**比對、區分大小寫：目錄請以 `/` 結尾（`/wp-json/mcp` 也會放行 `/wp-json/mcp-admin`）。路徑不可含逗號。
+- WordPress 網站排除任何一個由 WordPress 處理的路徑後，整個 REST API 都可以不經密碼讀取（`?rest_route=` 優先於網址）；各端點本身的權限檢查仍然有效。
+- 修改防護、密碼或白名單時清單會保留；最後一項防護關閉時一併清除。`-list=protected` 會顯示清單。
+
+#### ⑤ IP / 網段免密碼白名單 (`-whitelist`)
 
 設定固定 IP 或公司網段免密碼直接通行（nginx `geo` 清單；白名單 IP 只是免輸入密碼，被拒絕的位置仍然拒絕）：
 
@@ -1616,7 +1634,7 @@ clp-helper/
 │   ├── config.sh            # 全域設定管理模組 (偏好設定與金鑰持久化)
 │   ├── core.sh              # 核心共用庫 (日誌、權限檢查、網域拼字建議、DB 存取)
 │   ├── httpauth.sh          # HTTP Basic 認證防護與 IP 白名單
-│   ├── httpauth_hook.py     # httpauth 的 nginx hook 檔（防護、IP 白名單）
+│   ├── httpauth_hook.py     # httpauth 的 nginx hook 檔（防護、IP 白名單、排除路徑）
 │   ├── httpauth_vhost.py    # vhost 中舊格式的 HTTP 認證區塊（列出、移除、遷移）
 │   ├── i18n.sh              # 國際化多語系 (i18n) 執行引擎
 │   ├── nginx_hooks.sh       # CloudPanel vhost 範本中的 nginx hook（-nginx-hooks）

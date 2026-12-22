@@ -6,9 +6,9 @@
 
 set -euo pipefail
 
-CLP_VERSION="1.5.0"
-CLP_BUILD_DATE="2026-12-21"
-CLP_BUILD_TIME="2026-12-21 18:13:45"
+CLP_VERSION="1.5.1"
+CLP_BUILD_DATE="2026-12-22"
+CLP_BUILD_TIME="2026-12-22 10:40:33"
 CLP_TIMESTAMP="${CLP_BUILD_TIME}"
 # 測試用的路徑覆寫變數不可帶進 root 執行的程式（clp_fileops.py、varnish_fix.py 會讀取）
 unset CLP_HOME_DIR CLP_NGINX_DIR
@@ -91,6 +91,7 @@ show_help() {
   echo -e "               -delete       $(_t "HELP_OPT_HTTPAUTH_DELETE")"
   echo -e "               -list         $(_t "HELP_OPT_HTTPAUTH_LIST")"
   echo -e "               -path         $(_t "HELP_OPT_HTTPAUTH_PATH")"
+  echo -e "               -exclude      $(_t "HELP_OPT_HTTPAUTH_EXCLUDE")"
   echo -e "               -whitelist    $(_t "HELP_OPT_HTTPAUTH_WHITELIST")"
   echo -e "               -wp-admin     $(_t "HELP_OPT_HTTPAUTH_WP_ADMIN")"
   echo ""

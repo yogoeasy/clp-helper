@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.5.0 (build 2026-12-21 18:13:45)`
+Output example:`CLP Helper v1.5.1 (build 2026-12-22 10:40:33)`
 
 Display global help menu:
 
@@ -183,7 +183,7 @@ sudo clp <module> [target_domain] [options...]
 | **`server`** | Server Operations & Hardening | `(no args)`, `install`, `-harden`, `-ufw`, `-ssh`, `-fail2ban`, `-clean` |
 | **`backup`** | Site & Database Backup | `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-expire=<Nd>` |
 | **`restore`** | Site & Database Restore | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}` |
-| **`httpauth`** | HTTP Authentication & Whitelisting | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-whitelist` |
+| **`httpauth`** | HTTP Authentication & Whitelisting | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-exclude`, `-whitelist` |
 | **`php-pm`** | PHP-FPM Pool Optimization | `<domain>`, `-all`, `-status`, `-fix`, `-max-children=`, `-idle-timeout=`, `-max-requests=` |
 | **`config`** | Global Preferences & Credentials | `-set <key>=<val>`, `-get <key>`, `-list`, `-unset <key>` |
 
@@ -1231,7 +1231,7 @@ sudo clp restore example.com -to=google -file=example.com-archive-20261001_03000
 
 Password protection and access control for sites. Password files are stored securely outside document roots at `/home/<user>/.htpasswd`.
 
-**Requires nginx hooks** (`sudo clp server -nginx-hooks=on`, see Site Management ⑪): the protection is kept in `/etc/nginx/clp-helper/sites/<domain>/httpauth.conf` (and `http/httpauth.conf` for the IP whitelist), so saving the vhost in CloudPanel no longer removes it. Protection written into the vhost by older versions can still be listed and turned off; `-nginx-hooks` moves it into the hook files.
+**Requires nginx hooks** (`sudo clp server -nginx-hooks=on`, see Site Management ⑪): the protection is kept in `/etc/nginx/clp-helper/sites/<domain>/httpauth.conf` (and `http/httpauth.conf` for the IP whitelist and the excluded paths), so saving the vhost in CloudPanel no longer removes it. Protection written into the vhost by older versions can still be listed and turned off; `-nginx-hooks` moves it into the hook files.
 
 - No `satisfy any`: denied locations (`.git`, `xmlrpc.php`) and IPs blocked in CloudPanel stay denied for whitelisted IPs and for users with the password.
 - Path protection only adds the password; requests below the path are still handled by the site's normal locations (static files, the wp-admin location, the denied locations).
@@ -1297,7 +1297,25 @@ Protect specific subdirectory:
 sudo clp httpauth example.com -path=/staging
 ```
 
-#### ④ IP / CIDR Whitelisting (`-whitelist`)
+#### ④ Paths That Need No Password (`-exclude`)
+
+Requests whose path starts with one of the given prefixes skip the password (for example, a WordPress endpoint that authenticates with application passwords, which use the same `Authorization` header as Basic Auth). It applies to both `-path` and `-wp-admin`, and needs protection kept in the nginx hook file.
+
+```bash
+sudo clp httpauth example.com -exclude=/wp-json/mcp/,/wp-json/other/
+```
+
+The list **replaces** the previous one. Clear it with:
+
+```bash
+sudo clp httpauth example.com -exclude=none
+```
+
+- Matching is a case-sensitive **prefix** match on the normalized path: end a directory with `/` (`/wp-json/mcp` also lets `/wp-json/mcp-admin` through). Paths cannot contain commas.
+- On WordPress, excluding any path handled by WordPress lets the whole REST API be read without the password (`?rest_route=` takes priority over the path). Each endpoint's own permission checks still apply.
+- The list is kept when the protection, password or whitelist changes, and is removed when the last protection is turned off. `-list=protected` shows it.
+
+#### ⑤ IP / CIDR Whitelisting (`-whitelist`)
 
 Allow specified IP addresses or office subnets direct access without passwords (an nginx `geo` list; whitelisted IPs skip only the password, denied locations stay denied):
 
@@ -1604,7 +1622,7 @@ clp-helper/
 │   ├── config.sh            # Global configuration management (clp config)
 │   ├── core.sh              # Core utilities (logging, checks, DB access, typos)
 │   ├── httpauth.sh          # HTTP Basic auth & IP whitelisting
-│   ├── httpauth_hook.py     # httpauth nginx hook files (protection, IP whitelist)
+│   ├── httpauth_hook.py     # httpauth nginx hook files (protection, IP whitelist, excluded paths)
 │   ├── httpauth_vhost.py    # Old-format vhost HTTP auth blocks (list, remove, migrate)
 │   ├── i18n.sh              # Internationalization (i18n) runtime engine
 │   ├── nginx_hooks.sh       # nginx hook lines in CloudPanel vhost templates (-nginx-hooks)
