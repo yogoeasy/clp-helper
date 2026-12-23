@@ -1154,7 +1154,7 @@ reject_extra_positionals() {
     if [[ -n "$sname" ]]; then
       # 密碼／token 不可由命令列傳入（會出現在 ps 與 log），也不建議改用 -選項=值
       log_info "$(_t "CORE_HINT_SECRET_NOT_ON_CMDLINE" "$sname")"
-    elif [[ -n "$prev_opt" && "$prev_opt" =~ ^(delete|del|add|path|whitelist|list|user|username|cf-waf|cf_waf|file|expire|to|type|ufw|allow|deny|icmp|unban|install|ssl|clone-from|clone_from|migrate|from|timezone|dns|smtp|exclude|varnish|port|max-children|idle-timeout|max-requests)$ ]]; then
+    elif [[ -n "$prev_opt" && "$prev_opt" =~ ^(delete|del|add|path|whitelist|list|user|username|cf-waf|cf_waf|file|from-domain|from_domain|expire|to|type|ufw|allow|deny|icmp|unban|install|ssl|clone-from|clone_from|migrate|from|timezone|dns|smtp|exclude|varnish|port|max-children|idle-timeout|max-requests)$ ]]; then
       # 若緊接在需要帶值的選項後面（例如 -cf-waf off、-delete user、-file backup.sql.gz、-expire 30d、-ufw off）
       log_info "$(_t "CORE_HINT_OPT_VALUE_FORMAT" "$prev_opt" "$shown")"
     elif [[ -n "$_known_flags" && "$extra_lower" =~ ^(${_known_flags})$ ]]; then

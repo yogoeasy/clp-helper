@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.5.2 (build 2026-12-23 11:23:13)`
+Output example:`CLP Helper v1.6.0 (build 2026-12-23 17:51:23)`
 
 Display global help menu:
 
@@ -182,7 +182,7 @@ sudo clp <module> [target_domain] [options...]
 | **`site`** | WordPress Site Management | `-new`, `-list`, `-on`, `-off`, `-ssl`, `-cf-waf`, `-cf-only`, `-varnish`, `-clone-from`, `-migrate`, `delete` |
 | **`server`** | Server Operations & Hardening | `(no args)`, `install`, `-harden`, `-ufw`, `-ssh`, `-fail2ban`, `-clean` |
 | **`backup`** | Site & Database Backup | `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-expire=<Nd>` |
-| **`restore`** | Site & Database Restore | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}` |
+| **`restore`** | Site & Database Restore | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-from-domain=<domain>` |
 | **`httpauth`** | HTTP Authentication & Whitelisting | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-exclude`, `-whitelist` |
 | **`php-pm`** | PHP-FPM Pool Optimization | `<domain>`, `-all`, `-status`, `-fix`, `-max-children=`, `-idle-timeout=`, `-max-requests=` |
 | **`config`** | Global Preferences & Credentials | `-set <key>=<val>`, `-get <key>`, `-list`, `-unset <key>` |
@@ -1225,6 +1225,24 @@ sudo clp restore example.com -to=google -file=example.com-archive-20261001_03000
 - **Years in neither file**: if the archive is from an earlier year than the compact (for example a December archive with a January compact), the archive's year is in neither file; it is left as it is on the site now, and a warning is shown.
 - **Disk space**: all files are unpacked at the same time (in `/var/tmp`; remote files are downloaded there as well). If space is short, restore the files one at a time instead.
 
+#### Another domain's database backup (`-from-domain`)
+
+A restore **refuses** a database file (`.sql`, `.sql.gz`) whose clp backup file name (`<domain>-{db|backup|full|compact|archive}-<YYYYMMDD_HHMMSS>.sql[.gz]`) carries another domain than the target site, before anything is downloaded or changed; `-y` and `--force` do not override this. A symlink (such as `/root/<domain>.sql`) is checked by the name it points to as well. Custom file names (for example `dump.sql`) are restored as before, without this check.
+
+To import another site's database backup into this site and rewrite its URLs:
+
+```bash
+sudo clp restore staging.example.com -file=example.com-db-20261005_120000.sql.gz -from-domain=example.com
+```
+
+- **Database only**: `.sql` / `.sql.gz` with `-file`, one file at a time (a list of files is refused). Images, plugins and themes do not come with it, and `.tar.gz` backups of another site are still refused. To copy a whole site, use `clp site -clone-from` or `-migrate`.
+- **What happens**: the file is imported, `$table_prefix` in `wp-config.php` is synced, then `home` and `siteurl` in the imported database must use `-from-domain` (with or without `www.`). Only then are the URLs replaced with `https://<target>` (the same replacement as `site -clone-from`, including file paths when the source site is on this server).
+- **If it stops after the import** (the table prefix cannot be synced, `home` / `siteurl` cannot be read or use another host, or the replacement fails): the database has already been replaced by the backup, clp says so, clears the cache and returns a non-zero exit code. When the database uses another host, clp prints the command to run again with that host.
+- **Remote backups**: with `-from-domain` and no `-path`, the remote folder of the source domain (`<backup-remote-dir>/<source>`) is searched.
+- **Requirements**: WP-CLI, and the target site has a `wp-config.php`. **Multisite is not supported** (clp only warns).
+- **URLs that are not replaced**: URLs and paths used as the *keys* of serialized arrays (a limit of WP-CLI `search-replace`, which only replaces values). They are mostly found in plugin caches and debug data. `site -clone-from` and `-migrate` use the same replacement and have the same limit.
+- **Leftover tables**: the import only replaces the tables contained in the backup; other tables of the target site stay. When you later restore the target site's own backup, the tables brought in from the source are not removed either and have to be cleaned up manually.
+
 ---
 
 ### 5. HTTP Basic Authentication (`clp httpauth`)
@@ -1628,7 +1646,8 @@ clp-helper/
 │   ├── nginx_hooks.sh       # nginx hook lines in CloudPanel vhost templates (-nginx-hooks)
 │   ├── php_fpm.sh           # Dynamic PHP-FPM detection and tuning
 │   ├── server.sh            # Server ops, hardening & 17-module installer
-│   └── site.sh              # Site management (create, clone, migrate, delete)
+│   ├── site.sh              # Site management (create, clone, migrate, delete)
+│   └── wp_replace.sh        # URL and path replacement in the database (clone, migrate, restore)
 ├── locales/                 # i18n language dictionary files (WordPress standard)
 │   ├── en_US.sh             # English locale strings (primary / fallback: en_US)
 │   ├── en.sh                # Compatibility redirect shim to en_US.sh

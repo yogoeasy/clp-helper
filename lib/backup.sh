@@ -17,6 +17,12 @@ if [[ -f "${CLP_ROOT_DIR:-}/lib/php_fpm.sh" ]]; then
   source "${CLP_ROOT_DIR}/lib/php_fpm.sh"
 fi
 
+# restore -from-domain 的網址替換（與 site -clone-from 共用）
+if ! declare -F _wp_replace_domain >/dev/null 2>&1; then
+  # shellcheck source=/dev/null
+  source "${CLP_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}/wp_replace.sh"
+fi
+
 # 備份預設值（BACKUP_DIR / BACKUP_REMOTE_DIR / BACKUP_TYPE / BACKUP_TO）由 config.sh 讀取
 if ! command -v config_get_valid >/dev/null 2>&1 && [[ -f "${CLP_ROOT_DIR:-}/lib/config.sh" ]]; then
   source "${CLP_ROOT_DIR}/lib/config.sh"
@@ -556,6 +562,183 @@ restore_sync_wp_table_prefix() {
       log_warn "$(_t "BACKUP_RESTORE_PREFIX_WARN_FAILED" "$output")"
       ;;
   esac
+  # 一般還原不因同步失敗而停止（呼叫端用 || true）；-from-domain 依結束代碼停止，不做網址替換
+  return "$rc"
+}
+
+# ------------------------------------------------------------------------------
+# 其他網域的 SQL 與 -from-domain（計畫 65）
+# ------------------------------------------------------------------------------
+# restore_valid_host <host>：已轉小寫的主機是否為合法網域（不靠 clean_domain 修正輸入中的引號、空白等字元）
+restore_valid_host() {
+  [[ -n "$1" && "$(clean_domain "$1")" == "$1" ]] && is_valid_domain "$1"
+}
+
+# restore_filename_domain <檔名>：clp 備份的資料庫檔名（<網域>-<類型>-<YYYYMMDD_HHMMSS>.sql[.gz]）中的網域（轉小寫）；
+#   其他檔名（自訂檔名）回傳 1
+restore_filename_domain() {
+  local re='^(.+)-(db|backup|full|compact|archive)-[0-9]{8}_[0-9]{6}\.sql(\.gz)?$' d
+  [[ "$1" =~ $re ]] || return 1
+  d="${BASH_REMATCH[1],,}"
+  restore_valid_host "$d" || return 1
+  printf '%s\n' "$d"
+}
+
+# restore_local_path <search_dir> <檔案>：本機還原實際取用的路徑（先找 <search_dir>/<檔案>，再找 <檔案> 本身）
+restore_local_path() {
+  if [[ -f "$1/$2" ]]; then
+    printf '%s\n' "$1/$2"
+  elif [[ -f "$2" ]]; then
+    printf '%s\n' "$2"
+  else
+    return 1
+  fi
+}
+
+# restore_source_names <source_is_remote> <search_dir> <檔案>：要檢查的檔名。
+#   本機的符號連結另外列出指向的檔名（/root/<網域>.sql 是 clone／migrate 建立的連結）；無法解析時回傳 1
+restore_source_names() {
+  local is_remote="$1" dir="$2" f="$3" p real
+  basename -- "$f"
+  [[ "$is_remote" -eq 0 ]] || return 0
+  p=$(restore_local_path "$dir" "$f") || return 0
+  [[ -L "$p" ]] || return 0
+  real=$(realpath "$p") || return 1
+  basename -- "$real"
+}
+
+# restore_check_source_domains <domain> <from_domain|""> <source_is_remote> <search_dir> <檔案...>
+#   依檔名判斷資料庫備份的網域；在下載、解壓、匯入之前呼叫。-y／--force 不放行。
+restore_check_source_domains() {
+  local domain="$1" from_domain="$2" is_remote="$3" dir="$4" f name names d
+  shift 4
+  for f in "$@"; do
+    [[ "$f" == *.sql || "$f" == *.sql.gz ]] || continue
+    if ! names=$(restore_source_names "$is_remote" "$dir" "$f"); then
+      log_error "$(_t "BACKUP_SITE_37" "$f")"
+      return 1
+    fi
+    while IFS= read -r name; do
+      d=$(restore_filename_domain "$name") || continue
+      if [[ -z "$from_domain" ]]; then
+        [[ "$d" == "$domain" ]] && continue
+        log_error "$(_t "BACKUP_RESTORE_ERR_FOREIGN_SQL" "$name" "$d" "$domain" "$d")"
+        return 1
+      elif [[ "$d" != "$from_domain" ]]; then
+        log_error "$(_t "BACKUP_RESTORE_ERR_FROM_FILE_MISMATCH" "$name" "$d" "$from_domain")"
+        return 1
+      fi
+    done <<< "$names"
+  done
+}
+
+# _restore_rerun_hint <domain> <host> <file> <source_is_remote> <remote> <remote_dir> <remote_src> <search_dir>
+#   資料庫中的主機與 -from-domain 不同時，印出以實際主機重跑的指令。
+#   clp 檔名帶有網域，同一個檔名會被檔名檢查擋下，所以要先複製成自訂檔名（遠端的暫存下載會在返回時清除）。
+_restore_rerun_hint() {
+  local domain="$1" host="$2" f="$3" is_remote="$4" remote="$5" remote_dir="$6" remote_src="$7" dir="$8"
+  local names name named=0 ext=".sql" path copy src
+  [[ "$f" == *.gz ]] && ext=".sql.gz"
+  names=$(restore_source_names "$is_remote" "$dir" "$f") || names=$(basename -- "$f")
+  while IFS= read -r name; do
+    restore_filename_domain "$name" >/dev/null && named=1
+  done <<< "$names"
+  copy="/root/restore-${host}${ext}"
+
+  if [[ "$named" -eq 0 ]]; then
+    log_info "$(_t "BACKUP_RESTORE_HINT_FROM_RERUN")"
+    if [[ "$is_remote" -eq 1 ]]; then
+      printf -v src 'sudo clp restore %s -to=%q -path=%q -file=%q -from-domain=%s' "$domain" "$remote" "$remote_dir" "$f" "$host"
+    else
+      path=$(restore_local_path "$dir" "$f") || path="$f"
+      [[ "$path" == /* ]] || path="${PWD}/${path}"
+      printf -v src 'sudo clp restore %s -to=local -file=%q -from-domain=%s' "$domain" "$path" "$host"
+    fi
+    log_info "  ${src}"
+    return 0
+  fi
+
+  log_info "$(_t "BACKUP_RESTORE_HINT_FROM_COPY")"
+  if [[ "$is_remote" -eq 1 ]]; then
+    printf -v src 'rclone copyto %q %q' "$remote_src" "$copy"
+  else
+    path=$(restore_local_path "$dir" "$f") || path="$f"
+    [[ "$path" == /* ]] || path="${PWD}/${path}"
+    printf -v src 'cp -i %q %q' "$path" "$copy"
+  fi
+  log_info "  ${src}"
+  log_info "  sudo clp restore ${domain} -to=local -file=${copy} -from-domain=${host}"
+}
+
+# restore_replace_from_domain <domain> <from_domain> <siteroot> <siteuser> <file> <source_is_remote>
+#     <remote> <remote_dir> <remote_src> <search_dir>
+#   匯入與 table prefix 同步之後：資料庫中的 home／siteurl 主機必須是 -from-domain（不分 www.），才把網址換成 <domain>。
+#   任何一步停止都回傳 1，並說明資料庫已經被取代。
+#   home／siteurl 直接查資料表：wp option get 會讀到 wp-config.php 的 WP_HOME／WP_SITEURL 常數。
+#   資料庫中的值不可信：顯示前去除控制字元，只有合法網域才放進建議指令。
+restore_replace_from_domain() {
+  local domain="$1" from_domain="$2" siteroot="$3" siteuser="$4" f="$5" is_remote="$6"
+  local remote="$7" remote_dir="$8" remote_src="$9" search_dir="${10}"
+  local prefix rows="" name value home="" siteurl="" h_host="" s_host="" h_bare s_bare host want="${from_domain#www.}" src_root
+  local url_re='^https?://([^/:?#]+)'
+
+  prefix=$(sudo -H -u "$siteuser" wp db prefix --skip-plugins --skip-themes --path="$siteroot" 2>/dev/null) || prefix=""
+  if [[ "$prefix" =~ ^[A-Za-z0-9_]+$ ]]; then
+    rows=$(sudo -H -u "$siteuser" wp db query \
+      "SELECT option_name, option_value FROM ${prefix}options WHERE option_name IN ('home','siteurl')" \
+      --skip-column-names --skip-plugins --skip-themes --path="$siteroot" 2>/dev/null) || rows=""
+  fi
+  while IFS=$'\t' read -r name value; do
+    case "$name" in
+      home) home="$value" ;;
+      siteurl) siteurl="$value" ;;
+    esac
+  done <<< "$rows"
+  # 兩個值都要是 http(s):// 網址才取主機；其他形式（裸網域、//、空值）視為讀不到
+  [[ "${home,,}" =~ $url_re ]] && h_host="${BASH_REMATCH[1]}"
+  [[ "${siteurl,,}" =~ $url_re ]] && s_host="${BASH_REMATCH[1]}"
+  if [[ -z "$h_host" || -z "$s_host" ]]; then
+    log_error "$(_t "BACKUP_RESTORE_ERR_FROM_UNREADABLE" "$from_domain")"
+    log_error "$(_t "BACKUP_RESTORE_ERR_NOT_REPLACED" "$domain")"
+    return 1
+  fi
+
+  h_bare="${h_host#www.}"
+  s_bare="${s_host#www.}"
+
+  if [[ "$h_bare" != "$want" || "$s_bare" != "$want" ]]; then
+    if [[ "$h_bare" != "$s_bare" ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_HOSTS_DIFFER" "$(strip_ctrl_chars "$h_host")" "$(strip_ctrl_chars "$s_host")")"
+      log_error "$(_t "BACKUP_RESTORE_ERR_NOT_REPLACED" "$domain")"
+    else
+      # 兩個主機只差 www.：其中一個是本站網域時，訊息與指令用另一個；兩個都是本站網域才算「已經是」
+      host="$h_host"
+      [[ "$host" != "$domain" ]] || host="$s_host"
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_HOST" "$(strip_ctrl_chars "$host")" "$from_domain")"
+      log_error "$(_t "BACKUP_RESTORE_ERR_NOT_REPLACED" "$domain")"
+      if [[ "$host" == "$domain" ]]; then
+        log_info "$(_t "BACKUP_RESTORE_INFO_FROM_ALREADY" "$domain")"
+      elif restore_valid_host "$host"; then
+        _restore_rerun_hint "$domain" "$host" "$f" "$is_remote" "$remote" "$remote_dir" "$remote_src" "$search_dir"
+      fi
+    fi
+    return 1
+  fi
+
+  local blogs
+  blogs=$(sudo -H -u "$siteuser" wp db query \
+    "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='${prefix}blogs'" \
+    --skip-column-names --skip-plugins --skip-themes --path="$siteroot" 2>/dev/null) || blogs=""
+  [[ "$blogs" =~ ^[1-9] ]] && log_warn "$(_t "BACKUP_RESTORE_WARN_FROM_MULTISITE" "$prefix")"
+
+  src_root=$(find_site_root "$from_domain" 2>/dev/null) || src_root=""
+  [[ -n "$src_root" ]] || log_warn "$(_t "BACKUP_RESTORE_WARN_FROM_PATHS" "$from_domain")"
+
+  log_step "$(_t "BACKUP_RESTORE_FROM_REPLACING" "$from_domain" "$domain")"
+  if ! _wp_replace_domain "$siteuser" "$siteroot" "$from_domain" "$domain" "$src_root"; then
+    log_error "$(_t "BACKUP_RESTORE_ERR_REPLACE_INCOMPLETE" "$domain")"
+    return 1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1184,6 +1367,37 @@ restore_site() {
   local source_is_remote=0
   [[ "$r_to" != "local" ]] && source_is_remote=1
 
+  # -from-domain：匯入其他網域的資料庫備份，匯入後把網址換成本站（計畫 65）。
+  # 是否帶了選項用 has_opt 判斷：空值也要當成錯誤，不可當成沒帶而直接匯入。
+  local from_domain=""
+  if has_opt "from-domain" || has_opt "from_domain"; then
+    from_domain=$(clean_domain "$(opt_get "from-domain" "$(opt_get "from_domain" "")")")
+    if ! restore_valid_host "$from_domain"; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_INVALID")"
+      return 1
+    fi
+    if [[ "$from_domain" == "$domain" ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_SAME" "$domain")"
+      return 1
+    fi
+    if [[ -z "$r_file" ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_NEEDS_FILE")"
+      return 1
+    fi
+    if [[ ! -f "${siteroot}/wp-config.php" || -L "${siteroot}/wp-config.php" ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_NO_WPCONFIG" "$domain")"
+      return 1
+    fi
+    if [[ -z "$siteuser" || "$siteuser" == "root" ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_NO_USER" "$domain")"
+      return 1
+    fi
+    if ! command -v wp >/dev/null 2>&1; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_NO_WP")"
+      return 1
+    fi
+  fi
+
   # 未指定 -path 時的預設搜尋位置（clp config: backup-dir / backup-remote-dir）
   local cfg_local_dir="" cfg_remote_dir=""
   if [[ -z "$r_path" ]]; then
@@ -1197,7 +1411,8 @@ restore_site() {
   local remote="" remote_dir="" search_dir=""
   if [[ "$source_is_remote" -eq 1 ]]; then
     remote="${r_to%:}"
-    remote_dir="${r_path:-${cfg_remote_dir}/${domain}}"
+    # 備份上傳到 <backup-remote-dir>/<備份當時的網域>
+    remote_dir="${r_path:-${cfg_remote_dir}/${from_domain:-$domain}}"
     remote_dir=$(echo "$remote_dir" | sed 's~^/~~; s~/$~~')
   else
     search_dir="${r_path:-${cfg_local_dir}}"
@@ -1420,6 +1635,22 @@ restore_site() {
     fi
   fi
 
+  # 其他網域的資料庫備份：在確認、資料庫檢查、下載之前擋下
+  local f
+  if [[ -n "$from_domain" ]]; then
+    if [[ ${#sel_files[@]} -gt 1 ]]; then
+      log_error "$(_t "BACKUP_RESTORE_ERR_FROM_MULTI")"
+      return 1
+    fi
+    for f in "${sel_files[@]}"; do
+      if [[ "$f" == *.tar.gz ]]; then
+        log_error "$(_t "BACKUP_RESTORE_ERR_FROM_ARCHIVE" "$(basename -- "$f")")"
+        return 1
+      fi
+    done
+  fi
+  restore_check_source_domains "$domain" "$from_domain" "$source_is_remote" "$search_dir" "${sel_files[@]}" || return 1
+
   # 確認需要終端機或 -y；在下載與解壓之前就檢查
   if [[ "$force_mode" -eq 0 ]]; then
     require_tty_or_yes || return 1
@@ -1428,7 +1659,7 @@ restore_site() {
   # 檢查組合並排出套用順序：每種類型最多一個；full 與無法判斷類型的封裝只能單獨還原
   local -a item_name=() item_kind=() item_year=()
   local -A seen_kind=()
-  local f fname fkind
+  local fname fkind
   for f in "${sel_files[@]}"; do
     fname=$(basename "$f")
     fkind=$(backup_file_type "$fname" "$domain")
@@ -1524,13 +1755,16 @@ restore_site() {
   local root_dir="${restore_cache}/root"
   (umask 077; mkdir "$root_dir") || return 1
 
-  local -a item_path=()
+  local -a item_path=() item_remote_src=()
+  local local_path
   for i in "${!sel_files[@]}"; do
     f="${sel_files[$i]}"
     if [[ "$source_is_remote" -eq 1 ]]; then
       log_step "$(_t "BACKUP_SITE_35" "${remote}" "${f}")"
+      item_remote_src[$i]="${remote}:${remote_dir}/${f}"
       rclone copy -P "${remote}:${remote_dir}/${f}" "$root_dir/" || {
         # Fallback: try root of remote
+        item_remote_src[$i]="${remote}:${f}"
         rclone copy -P "${remote}:${f}" "$root_dir/" || {
           log_error "$(_t "BACKUP_SITE_36")"
           return 1
@@ -1538,10 +1772,8 @@ restore_site() {
       }
       item_path+=("${root_dir}/${item_name[$i]}")
       chmod 600 "${item_path[$i]}" 2>/dev/null || true
-    elif [[ -f "${search_dir}/${f}" ]]; then
-      item_path+=("${search_dir}/${f}")
-    elif [[ -f "$f" ]]; then
-      item_path+=("$f")
+    elif local_path=$(restore_local_path "$search_dir" "$f"); then
+      item_path+=("$local_path")
     else
       log_error "$(_t "BACKUP_SITE_37" "${f}")"
       return 1
@@ -1697,6 +1929,10 @@ restore_site() {
     log_warn "$(_t "BACKUP_SNAPSHOT_SKIPPED_BY_OPTION")"
   fi
 
+  if [[ -n "$from_domain" ]]; then
+    log_warn "$(_t "BACKUP_RESTORE_FROM_NOTICE" "$from_domain" "$domain")"
+  fi
+
   # clp 不會自動備份，失敗也不會還原；-y／--force 也要印
   log_warn "$(_t "BACKUP_NO_AUTO_BACKUP_NOTICE" "$domain")"
 
@@ -1722,7 +1958,7 @@ restore_site() {
   # Step 4: Apply in order (archive → compact → full → db); a failure stops here and is NOT rolled back
   # ----------------------------------------------------------------------------
   log_step "$(_t "BACKUP_SITE_41" "${domain}")"
-  local any_files=0
+  local any_files=0 cross_failed=0 sql_i=-1
   for i in "${!item_name[@]}"; do
     if [[ -z "${item_src[$i]}" ]]; then
       # Pure DB Restore
@@ -1733,8 +1969,15 @@ restore_site() {
       fi
       log_success "$(_t "BACKUP_SITE_44")"
       if [[ -f "${siteroot}/wp-config.php" ]]; then
-        restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_sql[$i]}" "$siteuser"
+        local prefix_rc=0
+        restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_sql[$i]}" "$siteuser" || prefix_rc=$?
+        if [[ -n "$from_domain" && "$prefix_rc" -ne 0 ]]; then
+          log_error "$(_t "BACKUP_RESTORE_ERR_NOT_REPLACED" "$domain")"
+          cross_failed=1
+          break
+        fi
       fi
+      sql_i=$i
       continue
     fi
 
@@ -1748,14 +1991,14 @@ restore_site() {
       fi
       log_success "$(_t "BACKUP_SITE_48")"
       if [[ -f "${siteroot}/wp-config.php" && "${item_hascfg[$i]}" -eq 0 ]]; then
-        restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_sql[$i]}" "$siteuser"
+        restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_sql[$i]}" "$siteuser" || true
       fi
       rm -f "${item_sql[$i]}"
     fi
 
     # Sync web files（不覆蓋目前的 wp-config.php，只依備份中的版本同步 table prefix）
     if [[ -n "${item_wpcfg[$i]}" ]]; then
-      restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_wpcfg[$i]}" "$siteuser"
+      restore_sync_wp_table_prefix "${siteroot}/wp-config.php" "${item_wpcfg[$i]}" "$siteuser" || true
     fi
     local -a rsync_rules=() rsync_mode_args=()
     mapfile -d '' -t rsync_rules < "${root_dir}/rules_${i}"
@@ -1771,6 +2014,12 @@ restore_site() {
     any_files=1
   done
 
+  # -from-domain：網址替換在匯入與 table prefix 同步之後、清快取之前。失敗時仍清快取，最後回傳 1
+  if [[ -n "$from_domain" && "$cross_failed" -eq 0 ]]; then
+    restore_replace_from_domain "$domain" "$from_domain" "$siteroot" "$siteuser" "${sel_files[$sql_i]}" \
+      "$source_is_remote" "$remote" "$remote_dir" "${item_remote_src[$sql_i]:-}" "$search_dir" || cross_failed=1
+  fi
+
   if [[ "$any_files" -eq 1 ]]; then
     # PHP-FPM pool 固定值只在建立網站時套用；還原不改動使用者或 php-pm 調整過的值
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
@@ -1784,6 +2033,7 @@ restore_site() {
     fi
     sudo -H -u "$siteuser" wp transient delete --all --path="$siteroot" 2>/dev/null || sudo -H -u "$siteuser" wp transient delete --all --path="$siteroot" --skip-plugins 2>/dev/null || true
   fi
+  [[ "$cross_failed" -eq 0 ]] || return 1
 
   echo ""
   echo -e "${C_GREEN}${C_BOLD}======================================================================${C_NC}"
@@ -1821,6 +2071,7 @@ restore_handler() {
     echo -e "$(_t "BACKUP_HANDLER_17")"
     echo -e "$(_t "BACKUP_HANDLER_18")"
     echo -e "$(_t "BACKUP_HANDLER_19")"
+    echo -e "$(_t "BACKUP_HANDLER_FROM_DOMAIN")"
     echo -e "$(_t "BACKUP_HANDLER_20")"
     echo -e "$(_t "BACKUP_HANDLER_KEEP_EXTRA")"
     echo -e "$(_t "BACKUP_HANDLER_MIRROR_NOTE")"
@@ -1829,12 +2080,13 @@ restore_handler() {
     echo -e "  sudo clp restore example.com -file=example.com-db-20260921_120000.sql.gz"
     echo -e "  sudo clp restore example.com -file=example.com-archive-20260901_030000.tar.gz,example.com-compact-20260921_030000.tar.gz,example.com-db-20260921_030000.sql.gz"
     echo -e "  sudo clp restore example.com -to=google -type=full"
+    echo -e "  sudo clp restore staging.example.com -file=example.com-db-20260921_120000.sql.gz -from-domain=example.com"
     echo -e "  sudo clp restore example.com -type=compact -keep-extra"
     echo -e "  sudo clp restore example.com -file=example.com-db-20260921_120000.sql.gz -db-root"
     return 1
   fi
 
-  reject_extra_positionals raw_args "to|type|path|file|force|keep-extra|no-snapshot|db-root|db_root|y|yes" "$domain" "restore" || return 1
+  reject_extra_positionals raw_args "to|type|path|file|from-domain|from_domain|force|keep-extra|no-snapshot|db-root|db_root|y|yes" "$domain" "restore" || return 1
 
   require_site_exists "$domain" "$(_t "BACKUP_HANDLER_21")" || return 1
 

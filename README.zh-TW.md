@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.5.2 (建置時間 2026-12-23 11:23:13)`
+輸出範例：`CLP Helper v1.6.0 (建置時間 2026-12-23 17:51:23)`
 
 查看全域功能說明選單：
 
@@ -190,7 +190,7 @@ sudo clp <module> [target_domain] [options...]
 | **`site`** | WordPress 網站管理 | `-new`, `-list`, `-on`, `-off`, `-ssl`, `-cf-waf`, `-cf-only`, `-varnish`, `-clone-from`, `-migrate`, `delete` |
 | **`server`** | 主機維運與安全加固 | `(無參數狀態檢查)`, `install`, `-harden`, `-ufw`, `-ssh`, `-fail2ban`, `-clean` |
 | **`backup`** | 網站與資料庫備份 | `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-expire=<Nd>` |
-| **`restore`** | 備份還原作業 | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}` |
+| **`restore`** | 備份還原作業 | `[-file=<name>[,...]]`, `-type={db\|full\|compact\|archive}`, `-to={local\|<remote>}`, `-from-domain=<domain>` |
 | **`httpauth`** | HTTP 認證與存取防護 | `-add`, `-delete`, `-list`, `-wp-admin`, `-path`, `-exclude`, `-whitelist` |
 | **`php-pm`** | PHP-FPM 行程池調校 | `<domain>`, `-all`, `-status`, `-fix`, `-max-children=`, `-idle-timeout=`, `-max-requests=` |
 | **`config`** | 全域偏好設定與金鑰管理 | `-set <key>=<val>`, `-get <key>`, `-list`, `-unset <key>` |
@@ -1233,6 +1233,24 @@ sudo clp restore example.com -to=google -file=example.com-archive-20261001_03000
 - **兩個檔案都沒有的年份**：archive 的年份比 compact 早時（例如 12 月的 archive 與 1 月的 compact），archive 那一年兩個檔案都沒有，會維持網站目前的內容，並顯示警告。
 - **磁碟空間**：所有檔案會同時解壓（在 `/var/tmp`；遠端檔案也下載到這裡）。空間不夠時，改為一次還原一個檔案。
 
+#### 其他網域的資料庫備份（`-from-domain`）
+
+資料庫檔案（`.sql`、`.sql.gz`）的 clp 備份檔名（`<網域>-{db|backup|full|compact|archive}-<YYYYMMDD_HHMMSS>.sql[.gz]`）中的網域不是目標網站時，還原會在下載與任何變更之前**拒絕**；`-y`、`--force` 也不放行。符號連結（例如 `/root/<網域>.sql`）另外檢查指向的檔名。自訂檔名（例如 `dump.sql`）照舊還原，不做這項檢查。
+
+要把其他網站的資料庫備份匯入本站，並替換網址：
+
+```bash
+sudo clp restore staging.example.com -file=example.com-db-20261005_120000.sql.gz -from-domain=example.com
+```
+
+- **只處理資料庫**：`.sql`／`.sql.gz`，必須搭配 `-file`，且一次只能一個檔案（多個檔案會拒絕）。圖片、外掛、佈景主題不會一起過來，其他網站的 `.tar.gz` 仍然拒絕。要複製整個網站，請使用 `clp site -clone-from` 或 `-migrate`。
+- **流程**：匯入檔案、同步 `wp-config.php` 的 `$table_prefix`，接著匯入後資料庫中的 `home` 與 `siteurl` 必須是 `-from-domain`（有沒有 `www.` 都可以），才把網址換成 `https://<目標網站>`（與 `site -clone-from` 相同的替換；來源網站在本機時一併替換檔案路徑）。
+- **匯入後停止時**（無法同步資料表前綴、讀不到 `home`／`siteurl` 或主機不同、替換失敗）：資料庫已經被這份備份取代，clp 會說明、清除快取並回傳非 0。資料庫中是其他主機時，clp 會印出以該主機重新執行的指令。
+- **遠端備份**：有 `-from-domain` 且沒有 `-path` 時，找來源網域的遠端目錄（`<backup-remote-dir>/<來源網域>`）。
+- **需求**：WP-CLI，且目標網站有 `wp-config.php`。**不支援 Multisite**（只警告）。
+- **不會替換的網址**：序列化陣列的「鍵」中的網址與路徑（WP-CLI `search-replace` 的限制，只替換值），常見於外掛的快取與除錯資料；`site -clone-from`、`-migrate` 使用相同的替換，也有這個限制。
+- **多出的資料表**：匯入只取代備份中有的資料表，目標網站原有的其他資料表會留著。之後還原目標網站自己的備份時，從來源帶進來的資料表也不會刪除，需要手動清理。
+
 ---
 
 ### 5. HTTP Basic 認證防護模組 (`clp httpauth`)
@@ -1640,7 +1658,8 @@ clp-helper/
 │   ├── nginx_hooks.sh       # CloudPanel vhost 範本中的 nginx hook（-nginx-hooks）
 │   ├── php_fpm.sh           # PHP-FPM 行程池動態偵測與調校
 │   ├── server.sh            # 伺服器維運、安全加固與 17 模組安裝器
-│   └── site.sh              # 網站管理模組 (建立、停啟用、複製、搬移、刪除)
+│   ├── site.sh              # 網站管理模組 (建立、停啟用、複製、搬移、刪除)
+│   └── wp_replace.sh        # 資料庫中的網址與路徑替換（複製、搬移、還原共用）
 ├── locales/                 # i18n 語系定義檔目錄 (WordPress 標準代碼)
 │   ├── en_US.sh             # 英文語系字典 (基準 / 預設 en_US)
 │   ├── en.sh                # 相容性重導向 shim 至 en_US.sh

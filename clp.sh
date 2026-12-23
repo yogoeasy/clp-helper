@@ -6,9 +6,9 @@
 
 set -euo pipefail
 
-CLP_VERSION="1.5.2"
+CLP_VERSION="1.6.0"
 CLP_BUILD_DATE="2026-12-23"
-CLP_BUILD_TIME="2026-12-23 11:23:13"
+CLP_BUILD_TIME="2026-12-23 17:51:23"
 CLP_TIMESTAMP="${CLP_BUILD_TIME}"
 # 測試用的路徑覆寫變數不可帶進 root 執行的程式（clp_fileops.py、varnish_fix.py 會讀取）
 unset CLP_HOME_DIR CLP_NGINX_DIR
@@ -105,6 +105,7 @@ show_help() {
   echo -e "               -type={db|full|compact}"
   echo -e "               -to={local|<remote>}"
   echo -e "               [-file=<name>] $(_t "HELP_OPT_RESTORE_FILE")"
+  echo -e "               -from-domain=<domain> $(_t "HELP_OPT_RESTORE_FROM_DOMAIN")"
   echo ""
   echo -e "  ${C_GREEN}php-pm${C_NC}     $(_t "HELP_DESC_PHP_PM")"
   echo -e "               <domain>      $(_t "HELP_OPT_PHP_PM_DOMAIN")"
