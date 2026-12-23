@@ -1190,7 +1190,6 @@ CLP_I18N_en_US_BACKUP_DB_ERR_NAME_UNSAFE="Refusing to use the database name '%s'
 CLP_I18N_en_US_BACKUP_DB_ERR_ROOT_FAILED="The database '%s' could not be accessed with the site credentials or the MySQL root account (-db-root connects only to the CloudPanel MySQL master server; names may contain only letters, digits, '_' and '-')."
 CLP_I18N_en_US_BACKUP_RESTORE_ERR_DB_ACCESS="Cannot access the database of %s. Nothing has been changed."
 CLP_I18N_en_US_BACKUP_RESTORE_ERR_FOREIGN_ARCHIVE="The archive %s does not contain the top-level folder %s/ (it may belong to another site). Nothing has been changed. To copy a site to another domain, use clp site -clone-from or -migrate."
-CLP_I18N_en_US_BACKUP_RESTORE_WARN_SKIP_NAME="Skipping uploads entry with an unsupported name: %s"
 CLP_I18N_en_US_BACKUP_RESTORE_ERR_NO_SITE_USER="Cannot determine the site user of %s; files are restored as the site user. Nothing has been changed."
 CLP_I18N_en_US_BACKUP_RESTORE_WARN_VANISHED="Some files disappeared from the restore source while copying; the rest of the restore continued."
 CLP_I18N_en_US_BACKUP_RESTORE_ERR_FOREIGN_OWNED="Files are restored as the site user %s, but these items in the site are owned by another user and cannot be replaced. Run: chown -R %s: %s (after checking the list), then restore again. Nothing has been changed:"

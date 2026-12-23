@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.5.1 (建置時間 2026-12-22 10:40:33)`
+輸出範例：`CLP Helper v1.5.2 (建置時間 2026-12-23 11:23:13)`
 
 查看全域功能說明選單：
 

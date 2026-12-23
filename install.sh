@@ -6,8 +6,8 @@
 
 set -euo pipefail
 
-CLP_VERSION="1.5.1"
-CLP_BUILD_TIME="2026-12-22 10:40:33"
+CLP_VERSION="1.5.2"
+CLP_BUILD_TIME="2026-12-23 11:23:13"
 
 # Colors
 C_RED=$'\033[0;31m'

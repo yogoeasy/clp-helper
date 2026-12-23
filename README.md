@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.5.1 (build 2026-12-22 10:40:33)`
+Output example:`CLP Helper v1.5.2 (build 2026-12-23 11:23:13)`
 
 Display global help menu:
 

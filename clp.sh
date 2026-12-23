@@ -6,9 +6,9 @@
 
 set -euo pipefail
 
-CLP_VERSION="1.5.1"
-CLP_BUILD_DATE="2026-12-22"
-CLP_BUILD_TIME="2026-12-22 10:40:33"
+CLP_VERSION="1.5.2"
+CLP_BUILD_DATE="2026-12-23"
+CLP_BUILD_TIME="2026-12-23 11:23:13"
 CLP_TIMESTAMP="${CLP_BUILD_TIME}"
 # 測試用的路徑覆寫變數不可帶進 root 執行的程式（clp_fileops.py、varnish_fix.py 會讀取）
 unset CLP_HOME_DIR CLP_NGINX_DIR

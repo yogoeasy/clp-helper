@@ -82,6 +82,25 @@ backup_rsync_exclude_args() {
   done
 }
 
+# backup_year_exclude_args <uploads 在封裝中的路徑> <年份>
+#   設定 BACKUP_YEAR_EXCLUDES 陣列：排除 uploads 第一層「不是該年份、也不是隱藏檔」的全部項目。
+#   以固定數量的規則表示（逐字元排除與年份不同的名稱），參數長度與 uploads 的項目數量無關；
+#   一個項目一條 --exclude 時，項目很多的網站會超過系統的參數長度上限（Argument list too long）。
+#   例：2026 → [!2.]*、2、2[!0]*、20、20[!2]*、202、202[!6]*、2026[!/]*（tar 的 * 也比對 /）
+backup_year_exclude_args() {
+  local base="$1" year="$2" i prefix="" c
+  # --anchored：只比對封裝最上層的路徑，不影響網站中其他目錄內的同名路徑（只作用於後面的規則，要放在其他 --exclude 之後）
+  BACKUP_YEAR_EXCLUDES=(--anchored --exclude="${base}/[!${year:0:1}.]*")
+  for ((i = 0; i < ${#year}; i++)); do
+    c="${year:i:1}"
+    if [[ -n "$prefix" ]]; then
+      BACKUP_YEAR_EXCLUDES+=(--exclude="${base}/${prefix}" --exclude="${base}/${prefix}[!${c}]*")
+    fi
+    prefix+="$c"
+  done
+  BACKUP_YEAR_EXCLUDES+=(--exclude="${base}/${year}[!/]*")
+}
+
 # backup_path_is_excluded <相對於網站根目錄的路徑>
 #   路徑符合 CLP_BACKUP_EXCLUDES 任一規則時回傳 0。
 backup_path_is_excluded() {
@@ -675,22 +694,13 @@ backup_site() {
     exclude_args+=(--exclude="${domain}/wp-content/shield")
     exclude_args+=(--exclude="${domain}/wp-content/WPvivid_Uploads")
 
-    # Exclude all upload subdirectories except current year
-    local uploads_dir="${siteroot}/wp-content/uploads"
-    if [[ -d "$uploads_dir" ]]; then
-      for item in "$uploads_dir"/*; do
-        if [[ -e "$item" ]]; then
-          local base
-          base=$(basename "$item")
-          if [[ "$base" != "$current_year" ]]; then
-            exclude_args+=(--exclude="${domain}/wp-content/uploads/${base}")
-          fi
-        fi
-      done
-    fi
+    # uploads 只保留今年的目錄與隱藏檔，其餘由 archive 類型備份
+    backup_year_exclude_args "${domain}/wp-content/uploads" "$current_year"
+    exclude_args+=("${BACKUP_YEAR_EXCLUDES[@]}")
 
     local tar_rc=0
-    backup_tar_create --warning=no-file-changed \
+    # LC_ALL=C：以位元組比對，檔名不是合法 UTF-8 時規則仍然有效
+    LC_ALL=C backup_tar_create --warning=no-file-changed \
       --ignore-failed-read \
       -czf "$tar_file" \
       -C "$(dirname "$siteroot")" \
@@ -716,27 +726,34 @@ backup_site() {
     local tar_file="${tmp_work_dir}/${domain}-archive-${timestamp}.tar.gz"
     log_info "$(_t "BACKUP_SITE_ARCHIVE_PACKING" "${current_year}")"
 
-    local archive_members=()
+    # 成員清單寫進檔案（以 NUL 分隔），避免項目很多時超過參數長度上限；檔名可含換行或萬用字元。
+    # 不略過失效的符號連結：compact 不含這些項目。LC_ALL=C：檔名不是合法 UTF-8 時規則仍然有效
+    local archive_list="${tmp_work_dir}/archive-members"
+    ( umask 077; : > "$archive_list" )
     local uploads_dir="${siteroot}/wp-content/uploads"
     if [[ -d "$uploads_dir" ]]; then
-      for item in "$uploads_dir"/*; do
-        if [[ -e "$item" ]]; then
-          local base
-          base=$(basename "$item")
-          if [[ "$base" != "$current_year" ]] && ! backup_path_is_excluded "wp-content/uploads/${base}"; then
-            archive_members+=("${domain}/wp-content/uploads/${base}")
-          fi
-        fi
+      local -a find_skip=()
+      local p
+      for p in "${CLP_BACKUP_EXCLUDES[@]}"; do
+        # 只有 uploads 第一層的規則；更深的路徑由 tar 的 --exclude 處理
+        [[ "$p" == wp-content/uploads/* && "${p#wp-content/uploads/}" != */* ]] && find_skip+=(! -name "${p#wp-content/uploads/}")
       done
+      # 結尾的 / 讓 uploads 本身是符號連結時也能列出內容；清單不完整時不可繼續（備份會缺檔）
+      if ! LC_ALL=C find "${uploads_dir}/" -mindepth 1 -maxdepth 1 ! -name '.*' ! -name "$current_year" \
+        ${find_skip[@]+"${find_skip[@]}"} -printf "${domain}/wp-content/uploads/%f\\0" >> "$archive_list"; then
+        log_error "$(_t "BACKUP_SITE_ARCHIVE_FAILED")"
+        rm -rf "$tmp_work_dir"
+        return 1
+      fi
     fi
     local extra_dir
     for extra_dir in shield WPvivid_Uploads; do
-      if [[ -e "${siteroot}/wp-content/${extra_dir}" ]]; then
-        archive_members+=("${domain}/wp-content/${extra_dir}")
+      if [[ -e "${siteroot}/wp-content/${extra_dir}" || -L "${siteroot}/wp-content/${extra_dir}" ]]; then
+        printf '%s\0' "${domain}/wp-content/${extra_dir}" >> "$archive_list"
       fi
     done
 
-    if [[ ${#archive_members[@]} -eq 0 ]]; then
+    if [[ ! -s "$archive_list" ]]; then
       log_warn "$(_t "BACKUP_SITE_ARCHIVE_EMPTY" "${domain}" "${current_year}")"
       rm -rf "$tmp_work_dir"
       return 0
@@ -749,7 +766,7 @@ backup_site() {
       -czf "$tar_file" \
       -C "$(dirname "$siteroot")" \
       "${BACKUP_TAR_EXCLUDES[@]}" \
-      -- "${archive_members[@]}" || tar_rc=$?
+      --null -T "$archive_list" || tar_rc=$?
     # 結束代碼 1 只表示打包期間有檔案變動，備份仍可用；2 以上才是失敗
     if [[ "$tar_rc" -eq 1 ]]; then
       log_warn "$(_t "BACKUP_WARN_FILES_CHANGED")"
@@ -1051,27 +1068,14 @@ restore_build_rsync_rules() {
     archive)
       # archive 只作用在「封裝中實際存在」的 wp-content/uploads 子項目（備份當年與隱藏檔除外，屬於 compact），
       # 以及備份中確實存在的 wp-content/shield、WPvivid_Uploads；其餘路徑（包括比備份新的年份）一律不動。
-      # 被排除的路徑不會被 --delete 刪除。名稱含 rsync 萬用字元或換行時略過，避免規則變成比對所有項目。
+      # 被排除的路徑不會被 --delete 刪除。規則數量固定，不隨 uploads 的項目數量增加（每個項目一條時會超過參數長度上限）：
+      # P（protect）保護第一層中封裝沒有的項目不被刪除；* 不比對 /，所以封裝中的目錄內多餘的檔案仍會刪除。
       RESTORE_RSYNC_RULES+=(--include='/wp-content/')
-      if [[ -d "${src}/wp-content/uploads" ]]; then
+      if [[ -d "${src}/wp-content/uploads" && ! -L "${src}/wp-content/uploads" ]]; then
         [[ -z "$year" ]] && rc=2
-        RESTORE_RSYNC_RULES+=(--include='/wp-content/uploads/')
-        local entry name
-        for entry in "${src}/wp-content/uploads/"*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          name="${entry##*/}"
-          [[ -n "$year" && "$name" == "$year" ]] && continue
-          [[ -n "$skip_year" && "$name" == "$skip_year" ]] && continue
-          if [[ "$name" == *[\*\?\[\\]*|| "$name" == *$'\n'* ]]; then
-            log_warn "$(_t "BACKUP_RESTORE_WARN_SKIP_NAME" "$name")"
-            continue
-          fi
-          if [[ -d "$entry" && ! -L "$entry" ]]; then
-            RESTORE_RSYNC_RULES+=(--include="/wp-content/uploads/${name}/***")
-          else
-            RESTORE_RSYNC_RULES+=(--include="/wp-content/uploads/${name}")
-          fi
-        done
+        [[ -n "$year" ]] && RESTORE_RSYNC_RULES+=(--exclude="/wp-content/uploads/${year}")
+        [[ -n "$skip_year" ]] && RESTORE_RSYNC_RULES+=(--exclude="/wp-content/uploads/${skip_year}")
+        RESTORE_RSYNC_RULES+=(--exclude='/wp-content/uploads/.*' --filter='P /wp-content/uploads/*' --include='/wp-content/uploads/***')
       fi
       local extra_dir
       for extra_dir in shield WPvivid_Uploads; do

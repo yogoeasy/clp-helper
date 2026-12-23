@@ -1189,7 +1189,6 @@ CLP_I18N_zh_TW_BACKUP_DB_ERR_NAME_UNSAFE="不使用 wp-config.php 中的資料�
 CLP_I18N_zh_TW_BACKUP_DB_ERR_ROOT_FAILED="無法以網站帳密或 MySQL root 帳號存取資料庫 '%s'（-db-root 只連 CloudPanel 的 MySQL master；名稱只能包含英數字、'_' 與 '-'）。"
 CLP_I18N_zh_TW_BACKUP_RESTORE_ERR_DB_ACCESS="無法存取 %s 的資料庫，未做任何變更。"
 CLP_I18N_zh_TW_BACKUP_RESTORE_ERR_FOREIGN_ARCHIVE="封裝 %s 中沒有最上層目錄 %s/（可能是其他網站的備份），未做任何變更。要把網站複製到其他網域，請使用 clp site -clone-from 或 -migrate。"
-CLP_I18N_zh_TW_BACKUP_RESTORE_WARN_SKIP_NAME="略過名稱不支援的 uploads 項目：%s"
 CLP_I18N_zh_TW_BACKUP_RESTORE_ERR_NO_SITE_USER="找不到 %s 的網站使用者；檔案改由網站使用者還原，無法繼續。未做任何變更。"
 CLP_I18N_zh_TW_BACKUP_RESTORE_WARN_VANISHED="部分來源檔案在複製時消失，其餘還原已繼續完成。"
 CLP_I18N_zh_TW_BACKUP_RESTORE_ERR_FOREIGN_OWNED="檔案改由網站使用者 %s 還原，但網站中下列項目屬於其他使用者，無法覆寫。請確認清單後執行：chown -R %s: %s，再重新還原。未做任何變更："
