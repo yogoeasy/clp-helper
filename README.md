@@ -5,7 +5,7 @@
 > 💡 *歡迎使用繁體中文！若您習慣閱讀繁體中文，請點擊上方連結查閱完整手冊。Issues 與 Discussions 亦歡迎使用中文交流。*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![OS: Ubuntu 22.04 / 24.04 / 26.04](https://img.shields.io/badge/OS-Ubuntu%2022.04%20%7C%2024.04%20%7C%2026.04%20LTS-orange.svg)](https://ubuntu.com/)
+[![OS: Ubuntu 22.04 / 24.04 / 26.04, Debian 13](https://img.shields.io/badge/OS-Ubuntu%2022.04%20%7C%2024.04%20%7C%2026.04%20LTS%20%7C%20Debian%2013-orange.svg)](https://ubuntu.com/)
 [![Platform: CloudPanel v2](https://img.shields.io/badge/Platform-CloudPanel%20v2-blue.svg)](https://www.cloudpanel.io/)
 [![Shell: Bash 5+](https://img.shields.io/badge/Shell-Bash%205%2B-green.svg)](https://www.gnu.org/software/bash/)
 
@@ -65,12 +65,12 @@
 
 | Item | Requirement |
 | :--- | :--- |
-| **Operating System** | Ubuntu 22.04 LTS / Ubuntu 24.04 LTS / Ubuntu 26.04 LTS (Standard and Minimal images; tested)<br>Debian 11 / Debian 12 (expected to work, but not tested) |
+| **Operating System** | Ubuntu 22.04 LTS / Ubuntu 24.04 LTS / Ubuntu 26.04 LTS (Standard and Minimal images; tested)<br>Debian 13 (tested with MariaDB 11.8)<br>Debian 11 / Debian 12 (expected to work, but not tested) |
 | **Control Panel** | CloudPanel v2 |
 | **Permissions** | `root` user privilege (`sudo`) |
 | **Environment** | Bash 5.0+, `curl`, `rsync`, `tar`, `gzip` (installer auto-installs missing packages) |
 
-All end-to-end testing has been done on Ubuntu 22.04, 24.04, and 26.04. Debian is supported by CloudPanel and CLP Helper does not block it, but it has not been tested. Please report any issues.
+End-to-end testing has been done on Ubuntu 22.04, 24.04, and 26.04, and on Debian 13 with MariaDB 11.8 (other database engines have not been tested there). On Debian 13, the `dns` module of `clp server install` is skipped because systemd-resolved is not installed by default. Debian 11 and 12 are supported by CloudPanel and CLP Helper does not block them, but they have not been tested. Please report any issues.
 
 > [!NOTE]
 > **Ubuntu 22.04**: CloudPanel's Nginx package for 22.04 (1.21.x) has no `/etc/nginx/global_settings`, and its site vhosts do not include one, so the `nginx_security` rules (blocking `.user.ini` and `debug.log`) are skipped there by `clp server install` and `clp server -harden`. Everything else works. Use Ubuntu 24.04 or 26.04 if you need these rules.
@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.6.0 (build 2026-12-23 17:51:23)`
+Output example:`CLP Helper v1.6.1 (build 2026-12-24 11:14:35)`
 
 Display global help menu:
 
@@ -437,7 +437,7 @@ Use specific Cloudflare API credentials file:
 sudo clp site example.com -ssl=on -dns -api=my-cloudflare.ini
 ```
 
-Without `-api`, the token file is picked by name (`example.com.ini`, or a file named after a parent domain). When no file name matches and several are available, an interactive run lists them so you can pick one; this also applies to `-new`, `-clone` and `-migrate`. With `-y` or without a terminal, add `-api=<name>` instead, otherwise it falls back to HTTP-01 (which fails while the domain is proxied through Cloudflare with SSL mode Full (strict), or does not point to this server yet).
+Without `-api`, the token file is picked by name (`example.com.ini`, or a file named after a parent domain). When no file name matches and several are available, an interactive run lists them so you can pick one; this also applies to `-new`, `-clone` and `-migrate`. With `-y` or without a terminal, add `-api=<name>` instead, otherwise it falls back to HTTP-01 (which fails while the domain is proxied through Cloudflare with SSL mode Full (strict), or does not point to this server yet). certbot and its renewal cron job are installed only once a usable Cloudflare token is found: a wrong `-api=` or an HTTP-01 fallback installs neither.
 
 Issue CloudPanel native HTTP-01 SSL (domain pointing to server IP):
 
@@ -786,6 +786,7 @@ sudo clp site example.com -vhost=update -template=WordPress   # choose the templ
 - **Status**: *up to date*; *older official version* (identical to an official version clp recorded earlier, safe to update); *customised* (differs from every known official version: edited in the panel, or an official version from before clp started recording; `-force` replaces it, a backup is kept). Line endings, trailing spaces and the `server_name` lines are ignored in the comparison.
 - clp records CloudPanel's official templates every day (`/etc/cron.d/clp-helper`, 07:30, in `/root/.clp/vhost-templates/`); a version that changed before clp was installed cannot be recognised and shows as customised.
 - A site created from the WordPress template before 2024-11 is identical to the current WooCommerce template and shows as WooCommerce; use `-template=WordPress` to update it.
+- **www redirect block**: CloudPanel puts a redirect block (`www.` to the apex domain, or the other way round) in front of the template of such a site. `-vhost` compares and updates what follows it and keeps the block as it is. If the block was edited, the template shows as customised and clp cannot update it, even with `-force`.
 - **Update**: backs up the CloudPanel database, the site's template and its vhost to `/root/.clp/vhost-backup/<time>/<domain>/`, writes the new template (keeping the site's own `server_name` lines) and regenerates the vhost with CloudPanel's own code, exactly as clicking Save in the Vhost tab: settings such as Varnish, Cloudflare-only and Basic Auth follow what is set in CloudPanel (a Varnish site whose front end still bypasses Varnish starts using it). The clp nginx hook lines (see ⑪) are kept in the new template, so protection kept in hook files is not affected; old-format clp httpauth protection written in the vhost is applied again afterwards. If that or `nginx -t` fails, the template and vhost are restored.
 - If clp cannot use this CloudPanel version's code, only the template in the database is updated and you are asked to click Save in the site's Vhost tab.
 - Only PHP sites; a disabled site (`-off`) must be enabled first, because regenerating the vhost enables it.
@@ -839,7 +840,7 @@ The dashboard covers 3 key areas:
 
 #### ② Fresh VPS One-Click Deployment (`sudo clp server install`)
 
-Designed for newly provisioned Ubuntu / Debian VPS instances (Debian untested):
+Designed for newly provisioned Ubuntu / Debian VPS instances (Debian 11 and 12 untested):
 
 Interactive guided installer (choose database engine and 17 core modules):
 
@@ -871,7 +872,7 @@ sudo clp server install --dry-run
 3. `ufw`: Firewall default-deny, allow ports 22, 80, 443, 8443, drop ICMP ping
 4. `ssh_hardening`: Strict SSH key anti-lockout check, disable password authentication
 5. `fail2ban`: Brute-force protection rules and auto-ban jails
-6. `dns`: System DNS resolver optimization (Google 8.8.8.8 & Cloudflare 1.1.1.1)
+6. `dns`: System DNS resolver optimization (Google 8.8.8.8 & Cloudflare 1.1.1.1; skipped when systemd-resolved is not installed, e.g. Debian 13)
 7. `sysctl`: Linux kernel performance tuning (`swappiness=10`)
 8. `journald`: Limit systemd journal logs to 500M max disk usage
 9. `unattended_upgrades`: Automatic security patch updates
@@ -1180,6 +1181,8 @@ By default, a file restore deletes files on the site that are not in the backup 
 - **Always protected**: the current `wp-config.php` (the backup's version is not written; extract it from the backup file if you need it) and the cache and backup-plugin folders listed above.
 - **Confirmation**: all files are downloaded and unpacked first; then, in interactive mode, the number of items each file will delete and the first 20 are shown, and you type `yes` once to continue (answering anything else changes nothing). With `-y` or `--force` it proceeds directly. The notice below is printed in every case.
 - **Previous behavior**: add `-keep-extra` to overwrite without deleting.
+- **Directory permissions**: an `archive` backup has no entries for the site root, `wp-content` and `uploads`, so restoring it keeps the permissions those directories currently have.
+- **Interrupted runs**: when `clp backup` or `clp restore` is stopped by Ctrl-C, a dropped SSH connection or `kill`, or aborts on an error, it removes its temporary directory in `/var/tmp` (after the current step finishes). This does not apply to `kill -9` or a reboot.
 - **Not recoverable by clp**: clp does not back up before a restore and does not roll back a failed restore. Back up first (for example `clp backup example.com -type=full`).
 
 #### ④ No Automatic Backup or Rollback
@@ -1202,6 +1205,7 @@ sudo clp restore example.com -type=compact -keep-extra
 
 - **No automatic MySQL root**: if both fail, the command stops with an error. A restore checks database access before changing anything: if the restore imports a database (`.sql`, `full`, or an archive that contains a database dump), it stops there and nothing has been changed; a files-only restore (`compact`, `archive`) does not need the database.
 - **`-db-root`**: allows the MySQL root account as a last resort. It always connects to the CloudPanel MySQL master server from `clpctl db:show:master-credentials` (the `DB_HOST` in `wp-config.php` is ignored), and the database name may contain only letters, digits, `_` and `-`.
+- **A failed restore import tells you why**: a database that cannot be accessed, a damaged `.sql.gz`, or an SQL error while the connection works. In the last case the database's error lines are shown and written to the log, without the SQL fragment after `near '…'` or the value in `Duplicate entry '…'`.
 - **Database names starting with `-`** are never passed to `mysql`／`mysqldump` (WP-CLI runs as the site user and is not affected).
 - **`site -clone-from` / `-migrate`** import the database with the new site's database user only. The SQL comes from the source site or the remote host, so a failed import does not fall back to MySQL root: the command stops with an error and removes the new site and database (with `-force-replace`, the replaced site has already been deleted). If you trust the source, run again with `-db-root`; the SQL then runs with MySQL root privileges.
 
@@ -1510,7 +1514,7 @@ The first choice shown is the recommended one; `sudo bash install.sh -y` uses it
 | Key | Description | Allowed Values / Format |
 | :--- | :--- | :--- |
 | `lang` | Default CLI interface language | `auto` (follow the system locale), `en_US`, `zh_TW`; default `auto` |
-| `cf-token` | Cloudflare API Token for edge WAF & SSL DNS-01 automation | Token string or credentials file path (e.g. `/root/.secrets/example.ini`) |
+| `cf-token` | Cloudflare API Token for edge WAF & SSL DNS-01 automation | Credentials file path (e.g. `/root/.secrets/example.ini`), or a token string (visible in `ps` and shell history) |
 | `php-max-children` | Default `pm.max_children` for `clp php-pm` | 1–999999 or `auto`, default `15` |
 | `php-idle-timeout` | Default `pm.process_idle_timeout` for `clp php-pm` | e.g. `30s`, `5m`, default `30s` |
 | `php-max-requests` | Default `pm.max_requests` for `clp php-pm` | 0–999999999, default `300` |
@@ -1537,19 +1541,13 @@ Set system default language to English (WordPress standard):
 sudo clp config -set lang=en_US
 ```
 
-Set Cloudflare API Token (direct token string):
-
-```bash
-sudo clp config -set cf-token="your_cloudflare_api_token"
-```
-
-Set Cloudflare API Token (credentials file path - auto-extracts token):
+Set Cloudflare API Token from a credentials file (the token is extracted from it). A token typed directly as the value is still accepted, but it is visible to other users (`ps`) and stays in the shell history:
 
 ```bash
 sudo clp config -set cf-token="/root/.secrets/example.ini"
 ```
 
-Query configured value (sensitive tokens are automatically masked: 1234****cdef, shows source):
+Query configured value (sensitive values are always shown as `********`, with the token's source file):
 
 ```bash
 sudo clp config -get lang

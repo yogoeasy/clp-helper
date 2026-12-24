@@ -812,6 +812,34 @@ strip_ctrl_chars() {
   printf '%s' "$s"
 }
 
+# _site_db_import_show_err <err_file>：顯示 mysql 的 ERROR 行（最多一行、300 字元），clone／migrate／restore 共用
+#   MariaDB 會在 ERROR 前以兩條 -------------- 印出失敗的整段 SQL（可能含資料內容），不顯示也不寫入 log：
+#   只看最後一條分隔線之後的內容，取第一個 mysql 錯誤訊息格式的行（批次模式遇到第一個錯誤就停）；
+#   near '…' 之後是出錯位置的 SQL 片段（可能跨行），同樣去掉（錯誤代碼與行號保留）；
+#   Duplicate entry '值' 的值是資料內容，遮蔽後只保留重複的索引名稱（值可能含引號或跨行，取最後一個 ' for key '）
+_site_db_import_show_err() {
+  local line cut key
+  [[ -s "$1" ]] || return 0
+  line="$(awk '/^--------------[[:space:]]*$/ { hit = ""; next }
+               hit == "" && /^ERROR( [0-9]+ \(|:| at line [0-9]+)/ { hit = $0; next }
+               hit != "" && /\047 for key \047[^\047]*\047[[:space:]]*$/ { hit = hit " …" }
+               END { print hit }' "$1")" || return 0
+  [[ -n "$line" ]] || return 0
+  line=$(strip_ctrl_chars "$line")
+  cut="${line%%Duplicate entry \'*}"
+  # 前面已有引號時，這是 near '…' 片段中的文字，不是訊息本身
+  if [[ "$cut" != "$line" && "$cut" != *\'* ]]; then
+    key="${line##*\' for key \'}"
+    line="${cut}Duplicate entry '…'"
+    # 值跨行時索引名稱在後面的行（awk 已在行尾加 …），這一行的內容都是值：只接受像索引名稱的結尾
+    [[ "$key" =~ ^[A-Za-z0-9_.$-]+\'$ ]] && line+=" for key '${key}"
+  else
+    cut="${line%% near \'*}"
+    [[ "$cut" == "$line" ]] || line="${cut} near '…'"
+  fi
+  log_warn "$(_t "SITE_DB_IMPORT_ERR_LINE" "${line:0:300}")"
+}
+
 is_valid_domain() {
   local dom
   dom=$(clean_domain "$1")

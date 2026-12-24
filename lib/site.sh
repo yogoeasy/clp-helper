@@ -1132,9 +1132,7 @@ PYEOF
   fi
 
   # 2. 採用 Cloudflare DNS-01 憑證申請 (-dns 或預設)
-  check_certbot || return 1
-  ensure_certbot_renew_cron
-
+  # 先確認 Cloudflare 憑證，確定要用 certbot 才安裝它與排程（-api 錯誤或改用 HTTP-01 時主機不受影響）
   local ssl_domain
   ssl_domain=$(remove_www "$domain")
 
@@ -1181,6 +1179,9 @@ PYEOF
       fi
     fi
   fi
+
+  check_certbot || return 1
+  ensure_certbot_renew_cron
 
   local d_args=("-d" "$ssl_domain")
   local dot_count
@@ -3442,17 +3443,6 @@ _site_db_import() {
   [[ $rc -ne 0 ]] && _site_db_import_show_err "$err_file"
   rm -f "$err_file"
   return "$rc"
-}
-
-# _site_db_import_show_err <err_file>：顯示 mysql 的 ERROR 行（最後 3 行，每行最多 300 字元）
-#   MariaDB 會在 ERROR 前印出失敗的整段 SQL（可能含資料內容），不顯示也不寫入 log
-_site_db_import_show_err() {
-  local line
-  [[ -s "$1" ]] || return 0
-  while IFS= read -r line; do
-    line=$(strip_ctrl_chars "$line")
-    log_warn "$(_t "SITE_DB_IMPORT_ERR_LINE" "${line:0:300}")"
-  done < <(grep -E '^ERROR' "$1" | tail -n 3)
 }
 
 # php_version_installed <版本>：本機是否安裝了該版本的 PHP-FPM（CloudPanel 建站需要）
@@ -6681,12 +6671,7 @@ vhost_update_site() {
     log_success "$(_t "SITE_VHOST_INFO_LATEST" "$domain" "$name")"
     return 0
   fi
-  if [[ "$status" == "custom" && "$force" -ne 1 ]]; then
-    vhost_tpl_py diff --domain "$domain" --name "$name" < "${VHOST_STAGE}/export.json" || true
-    log_error "$(_t "SITE_VHOST_ERR_CUSTOM" "$domain" "$name")"
-    return 1
-  fi
-
+  # 先產生新範本：無法產生時（例如 www 轉址區塊被改過）-force 也沒有用，不可提示加 -force
   local new_tpl="${VHOST_STAGE}/new.tpl" brc=0
   ( umask 077; vhost_tpl_py build --domain "$domain" --name "$name" < "${VHOST_STAGE}/export.json" > "$new_tpl" ) || brc=$?
   if [[ "$brc" -eq 2 ]]; then
@@ -6694,6 +6679,11 @@ vhost_update_site() {
     return 1
   elif [[ "$brc" -ne 0 ]]; then
     log_error "$(_t "SITE_VHOST_ERR_BUILD" "$domain")"
+    return 1
+  fi
+  if [[ "$status" == "custom" && "$force" -ne 1 ]]; then
+    vhost_tpl_py diff --domain "$domain" --name "$name" < "${VHOST_STAGE}/export.json" || true
+    log_error "$(_t "SITE_VHOST_ERR_CUSTOM" "$domain" "$name")"
     return 1
   fi
   vhost_tpl_py diff --domain "$domain" --name "$name" < "${VHOST_STAGE}/export.json" || true
@@ -6847,6 +6837,7 @@ site_vhost() {
       else
         vhost_tpl_py diff --domain "$domain" --state "$VHOST_TPL_STATE" < "${VHOST_STAGE}/export.json" || rc=$?
       fi
+      [[ "$rc" -ne 3 ]] || log_error "$(_t "SITE_VHOST_ERR_BUILD" "$domain")"
       ;;
     update)
       vhost_update_site "$domain" "$name" "$force" || rc=$?

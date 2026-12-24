@@ -3,7 +3,7 @@
 > **語言切換 / Language**: **繁體中文** | [English](README.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![OS: Ubuntu 22.04 / 24.04 / 26.04](https://img.shields.io/badge/OS-Ubuntu%2022.04%20%7C%2024.04%20%7C%2026.04%20LTS-orange.svg)](https://ubuntu.com/)
+[![OS: Ubuntu 22.04 / 24.04 / 26.04, Debian 13](https://img.shields.io/badge/OS-Ubuntu%2022.04%20%7C%2024.04%20%7C%2026.04%20LTS%20%7C%20Debian%2013-orange.svg)](https://ubuntu.com/)
 [![Platform: CloudPanel v2](https://img.shields.io/badge/Platform-CloudPanel%20v2-blue.svg)](https://www.cloudpanel.io/)
 [![Shell: Bash 5+](https://img.shields.io/badge/Shell-Bash%205%2B-green.svg)](https://www.gnu.org/software/bash/)
 
@@ -63,12 +63,12 @@
 
 | 項目 | 需求說明 |
 | :--- | :--- |
-| **作業系統** | Ubuntu 22.04 LTS / Ubuntu 24.04 LTS / Ubuntu 26.04 LTS（一般版與 Minimal 映像檔；已實機測試）<br>Debian 11 / Debian 12（預期可運作，但未經實機測試） |
+| **作業系統** | Ubuntu 22.04 LTS / Ubuntu 24.04 LTS / Ubuntu 26.04 LTS（一般版與 Minimal 映像檔；已實機測試）<br>Debian 13（已搭配 MariaDB 11.8 實機測試）<br>Debian 11 / Debian 12（預期可運作，但未經實機測試） |
 | **管理面板** | CloudPanel v2 |
 | **執行權限** | `root` 使用者權限 (`sudo`) |
 | **系統環境** | Bash 5.0+, `curl`, `rsync`, `tar`, `gzip`（缺少的套件會由安裝程式自動安裝） |
 
-所有實機測試都在 Ubuntu 22.04、24.04 與 26.04 上進行。CloudPanel 支援 Debian，CLP Helper 也不會阻擋，但尚未在 Debian 上實機測試；如遇問題歡迎回報。
+實機測試在 Ubuntu 22.04、24.04、26.04，以及 Debian 13 搭配 MariaDB 11.8 上進行（Debian 13 尚未測試其他資料庫引擎）。Debian 13 預設沒有安裝 systemd-resolved，`clp server install` 的 `dns` 模組會略過。CloudPanel 支援 Debian 11 與 12，CLP Helper 也不會阻擋，但尚未實機測試；如遇問題歡迎回報。
 
 > [!NOTE]
 > **Ubuntu 22.04**：CloudPanel 在 22.04 的 Nginx 套件（1.21.x）沒有 `/etc/nginx/global_settings`，網站的 vhost 也不會載入它，所以 `clp server install` 與 `clp server -harden` 在 22.04 會略過 `nginx_security` 規則（阻擋 `.user.ini` 與 `debug.log`），其他功能不受影響。需要這些規則請使用 Ubuntu 24.04 或 26.04。
@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.6.0 (建置時間 2026-12-23 17:51:23)`
+輸出範例：`CLP Helper v1.6.1 (建置時間 2026-12-24 11:14:35)`
 
 查看全域功能說明選單：
 
@@ -445,7 +445,7 @@ sudo clp site example.com -dns
 sudo clp site example.com -ssl=on -dns -api=my-cloudflare.ini
 ```
 
-沒有 `-api` 時，依檔名選用 token 檔（`example.com.ini`，或以上層網域命名的檔案）。沒有任何檔名符合、但有多個可用時，互動執行會列出清單讓您選擇；`-new`、`-clone`、`-migrate` 也一樣。使用 `-y` 或沒有終端機時，請改加 `-api=<名稱>`，否則會改用 HTTP-01 驗證（網域經 Cloudflare 代理且 SSL 模式為 Full (strict)，或尚未指向本機時會失敗）。
+沒有 `-api` 時，依檔名選用 token 檔（`example.com.ini`，或以上層網域命名的檔案）。沒有任何檔名符合、但有多個可用時，互動執行會列出清單讓您選擇；`-new`、`-clone`、`-migrate` 也一樣。使用 `-y` 或沒有終端機時，請改加 `-api=<名稱>`，否則會改用 HTTP-01 驗證（網域經 Cloudflare 代理且 SSL 模式為 Full (strict)，或尚未指向本機時會失敗）。找到可用的 Cloudflare token 之後才會安裝 certbot 與續期排程；`-api=` 給錯或改用 HTTP-01 時，不會安裝 certbot，也不會加續期排程。
 
 申請 CloudPanel 原生 HTTP-01 SSL (網域已指向本機 IP)：
 
@@ -794,6 +794,7 @@ sudo clp site example.com -vhost=update -template=WordPress   # 明確指定範�
 - **狀態**：*最新*；*舊版官方範本*（與 clp 先前記錄過的某一版官方範本相同，可直接更新）；*有自訂修改*（與所有已知的官方版本都不同：在後台改過，或是 clp 開始記錄之前的官方版本；加 `-force` 才會覆蓋，會先備份）。比較時忽略換行字元、行尾空白與 `server_name` 那幾行。
 - clp 每天記錄 CloudPanel 的官方範本（`/etc/cron.d/clp-helper`，07:30，存在 `/root/.clp/vhost-templates/`）；安裝 clp 之前就已變更的版本無法辨識，會顯示為有自訂修改。
 - 2024-11 以前以 WordPress 範本建立的網站與目前的 WooCommerce 範本相同，會顯示為 WooCommerce；請加 `-template=WordPress` 更新。
+- **www 轉址區塊**：CloudPanel 在主網域與 `www.` 網站的範本前面加了一段轉址區塊（`www.` 轉到主網域，或反過來）。`-vhost` 只比較、更新它後面的部分，區塊原樣保留。區塊被修改過時，範本會顯示為有自訂修改，clp 無法更新（加 `-force` 也一樣）。
 - **更新**：先把 CloudPanel 資料庫、網站範本與 vhost 備份到 `/root/.clp/vhost-backup/<時間>/<網域>/`，寫入新範本（保留網站自己的 `server_name`），再用 CloudPanel 自己的程式重新產生 vhost，與在後台 Vhost 分頁按儲存相同：Varnish、Cloudflare-only、Basic Auth 等設定依 CloudPanel 目前的設定產生（前端尚未經過 Varnish 的 Varnish 網站會開始經過 Varnish）。新範本會保留 clp 的 nginx hook（見 ⑪），放在 hook 檔中的防護不受影響；寫在 vhost 中的舊格式 clp httpauth 防護會在之後重新套用。這一步或 `nginx -t` 失敗時，範本與 vhost 都會還原。
 - clp 無法使用此 CloudPanel 版本的程式時，只更新資料庫中的範本，並請你到該網站的 Vhost 分頁按儲存。
 - 只支援 PHP 網站；已停用（`-off`）的網站要先啟用，因為重新產生 vhost 會讓它重新啟用。
@@ -847,7 +848,7 @@ sudo clp server
 
 #### ② 全新伺服器一鍵部署與加固 (`sudo clp server install`)
 
-適用於剛開通的 Ubuntu／Debian VPS（Debian 未經測試）：
+適用於剛開通的 Ubuntu／Debian VPS（Debian 11、12 未經測試）：
 
 互動式引導安裝 (自選資料庫引擎與 17 個核心模組)：
 
@@ -879,7 +880,7 @@ sudo clp server install --dry-run
 3. `ufw`：防火牆預設拒絕，放行 22, 80, 443, 8443，阻擋 ICMP Ping
 4. `ssh_hardening`：SSH 嚴格金鑰防反鎖檢測，停用密碼登入
 5. `fail2ban`：安裝並設定暴力破解自動封鎖規則
-6. `dns`：調整系統 DNS 解析器 (Google 8.8.8.8 與 Cloudflare 1.1.1.1)
+6. `dns`：調整系統 DNS 解析器 (Google 8.8.8.8 與 Cloudflare 1.1.1.1；沒有安裝 systemd-resolved 時會略過，例如 Debian 13)
 7. `sysctl`：Linux 核心最佳化 (`swappiness=10`)
 8. `journald`：限制 Systemd 日誌上限為 500M，避免日誌占滿硬碟空間
 9. `unattended_upgrades`：啟用系統安全漏洞自動修補
@@ -1188,6 +1189,8 @@ sudo clp restore example.com -file=example.com-full-20261005_153000.tar.gz -to=b
 - **一律保護**：目前的 `wp-config.php`（不會寫入備份中的版本；需要時請從備份檔取出）、上方列出的快取與備份外掛目錄。
 - **確認提示**：先下載並解壓所有檔案，互動模式下再列出每個檔案將刪除的項目數量與前 20 筆，輸入一次 `yes` 才會繼續（輸入其他內容時什麼都不會變更）；使用 `-y` 或 `--force` 時直接執行。下方的提示一律會印出。
 - **保留舊行為**：加上 `-keep-extra` 只覆蓋、不刪除。
+- **目錄權限**：`archive` 備份中沒有網站根目錄、`wp-content`、`uploads` 本身的項目，還原時沿用這些目錄目前的權限。
+- **中斷時**：`clp backup`／`clp restore` 被 Ctrl-C、SSH 斷線、`kill` 停止，或因錯誤中止時，會移除自己在 `/var/tmp` 的暫存目錄（等目前的步驟結束後）。`kill -9` 與主機重開機不適用。
 - **clp 不會幫你還原**：還原前 clp 不會備份，還原失敗也不會自動回復。請先備份（例如 `clp backup example.com -type=full`）。
 
 #### ④ 不會自動備份或回復
@@ -1210,6 +1213,7 @@ sudo clp restore example.com -type=compact -keep-extra
 
 - **不會自動改用 MySQL root**：兩者都失敗時直接報錯。還原會在變更任何內容之前先確認資料庫可以存取：會匯入資料庫的還原（`.sql`、`full`，或內含資料庫備份的封裝）在這裡停止，尚未變更任何內容；只還原檔案（`compact`、`archive`）時不需要資料庫。
 - **`-db-root`**：允許最後改用 MySQL root 帳號。一律連 CloudPanel 的 MySQL master（`clpctl db:show:master-credentials` 提供的主機與埠號，不使用 `wp-config.php` 的 `DB_HOST`），資料庫名稱只能包含英數字、`_` 與 `-`。
+- **還原匯入失敗時會說明原因**：資料庫無法存取、`.sql.gz` 損壞，或連線正常但 SQL 匯入錯誤。最後一種會顯示資料庫回報的錯誤行並寫入記錄檔，`near '…'` 之後的 SQL 片段與 `Duplicate entry '…'` 中的值會去掉。
 - **以 `-` 開頭的資料庫名稱**：不會交給 `mysql`／`mysqldump`（WP-CLI 以網站使用者身分執行，不受影響）。
 - **`site -clone-from`／`-migrate`**：只用新網站的資料庫帳號匯入。匯入的 SQL 由來源網站或遠端主機決定，失敗時不會自動改用 MySQL root，而是報錯並移除新建的網站與資料庫（使用 `-force-replace` 時，被取代的舊網站已先刪除）。確定來源可信時，可加上 `-db-root` 重新執行，SQL 會以 MySQL root 權限執行。
 
@@ -1518,7 +1522,7 @@ CLP Helper 提供專屬的全域設定管理模組 (`clp config`)，用來保存
 | 設定鍵 (Key) | 說明 | 格式與範例 |
 | :--- | :--- | :--- |
 | `lang` | CLP Helper 預設命令列介面語言 | `auto`（依系統 locale 判斷）、`en_US`、`zh_TW`；預設 `auto` |
-| `cf-token` | Cloudflare API 權杖 (用於邊緣 WAF 與 SSL DNS-01 自動化) | Token 字串或憑證檔路徑 (如 `/root/.secrets/example.ini`) |
+| `cf-token` | Cloudflare API 權杖 (用於邊緣 WAF 與 SSL DNS-01 自動化) | 憑證檔路徑 (如 `/root/.secrets/example.ini`)，或 Token 字串（會出現在 `ps` 與 shell 歷史） |
 | `php-max-children` | `clp php-pm` 的 `pm.max_children` 預設值 | 1～999999 或 `auto`，預設 `15` |
 | `php-idle-timeout` | `clp php-pm` 的 `pm.process_idle_timeout` 預設值 | 例如 `30s`、`5m`，預設 `30s` |
 | `php-max-requests` | `clp php-pm` 的 `pm.max_requests` 預設值 | 0～999999999，預設 `300` |
@@ -1545,19 +1549,13 @@ sudo clp config -set lang=zh_TW
 sudo clp config -set lang=en_US
 ```
 
-設定全域 Cloudflare API Token (支援直接輸入 Token 字串)：
-
-```bash
-sudo clp config -set cf-token="your_cloudflare_api_token"
-```
-
-設定全域 Cloudflare API Token (支援直接傳入憑證檔路徑，自動提取 Token)：
+以憑證檔設定全域 Cloudflare API Token（自動從檔案取出 Token）。直接把 Token 寫成值仍可使用，但其他使用者可用 `ps` 看到，也會留在 shell 歷史：
 
 ```bash
 sudo clp config -set cf-token="/root/.secrets/example.ini"
 ```
 
-查詢已設定之參數 (機敏 Token 自動遮蔽顯示: 1234****cdef，並標註來源)：
+查詢已設定之參數（機密值一律顯示為 `********`，Token 會標註來源檔）：
 
 ```bash
 sudo clp config -get lang

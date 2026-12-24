@@ -346,13 +346,9 @@ mask_secret_value() {
   local k_lower
   k_lower=$(echo "$k" | tr '[:upper:]' '[:lower:]')
 
+  # 機密一律完全遮蔽（不顯示前後碼：結果會印在畫面並寫入 log）；要看原值用 -get <key> --raw
   if [[ "$k_lower" =~ (token|secret|key|pass|pwd) ]]; then
-    local len=${#v}
-    if [[ $len -gt 8 ]]; then
-      local prefix="${v:0:4}"
-      local suffix="${v: -4}"
-      echo "${prefix}****${suffix}"
-    elif [[ $len -gt 0 ]]; then
+    if [[ -n "$v" ]]; then
       echo "********"
     else
       echo ""
@@ -383,7 +379,6 @@ show_config_help() {
   echo -e "${C_BOLD}$(_t "CONFIG_HELP_EXAMPLES"):${C_NC}"
   echo "  sudo clp config -set lang=zh_TW"
   echo "  sudo clp config -set lang=en_US"
-  echo "  sudo clp config -set cf-token=\"your_cloudflare_api_token\""
   echo "  sudo clp config -set cf-token=/root/.secrets/example.ini"
   echo "  sudo clp config -set php-max-children=50"
   echo "  sudo clp config -set php-idle-timeout=60s"

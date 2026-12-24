@@ -395,18 +395,17 @@ backup_db_dump() {
   return 1
 }
 
-# backup_db_load <db_creds> <sql_file>：以 mysql 匯入 .sql／.sql.gz（網站帳號，-db-root 時再試 root）
+# backup_db_load <db_creds> <sql_file> [<err_file>]：以 mysql 匯入 .sql／.sql.gz（網站帳號，-db-root 時再試 root）
+#   mysql 的錯誤寫入 <err_file>（只有真正執行 mysql 時才覆寫）；不直接顯示，內容可能含 SQL 片段
 backup_db_load() {
-  local db_creds="$1" sql_file="$2" who
+  local db_creds="$1" sql_file="$2" err_out="${3:-/dev/null}" who
   local reader=(cat "$sql_file")
   [[ "$sql_file" == *.gz ]] && reader=(gunzip -c "$sql_file")
   mysql_no_cmds_opt
   for who in site root; do
     [[ "$who" == "root" ]] && ! backup_db_root_allowed && break
-    local err_out=/dev/null
-    [[ "$who" == "root" ]] && err_out=/dev/stderr
     if backup_db_conn "$db_creds" "$who" && \
-       "${reader[@]}" | MYSQL_PWD="$BACKUP_DB_PASS" mysql "${BACKUP_DB_ARGS[@]}" "$CLP_MYSQL_NO_CMDS_OPT" "$BACKUP_DB_NAME" 2>"$err_out"; then
+       "${reader[@]}" 2>/dev/null | MYSQL_PWD="$BACKUP_DB_PASS" mysql "${BACKUP_DB_ARGS[@]}" "$CLP_MYSQL_NO_CMDS_OPT" "$BACKUP_DB_NAME" 2>"$err_out"; then
       return 0
     fi
   done
@@ -466,19 +465,35 @@ restore_import_sql() {
   local siteroot="${3:-}" siteuser="${4:-}"
   [[ -z "${db_creds%%$'\x1f'*}" ]] && return 1
 
+  # 三種匯入方式的錯誤輸出（root 專屬，600）；中斷時在還原的暫存目錄中一併清除
+  local err_file
+  err_file=$(umask 077; mktemp "${CLP_TMP_GUARD_DIR:-${TMPDIR:-/tmp}}/clpImportErr.XXXXXX") || return 1
+
   if [[ -n "$siteroot" ]] && backup_wp_ready "$siteroot" "$siteuser"; then
     local reader=(cat "$sql_file")
     [[ "$sql_file" == *.gz ]] && reader=(gunzip -c "$sql_file")
-    if "${reader[@]}" | sudo -H -u "$siteuser" wp db import - --path="$siteroot" >/dev/null 2>&1; then
+    if "${reader[@]}" 2>/dev/null | sudo -H -u "$siteuser" wp db import - --path="$siteroot" >/dev/null 2>"$err_file"; then
+      rm -f "$err_file"
       return 0
     fi
     log_warn "$(_t "BACKUP_IMPORT_SQL_WP_FAILED")"
   fi
 
-  if backup_db_load "$db_creds" "$sql_file"; then
+  if backup_db_load "$db_creds" "$sql_file" "$err_file"; then
+    rm -f "$err_file"
     return 0
   fi
-  backup_db_hint "$db_creds"
+  # 分辨失敗原因：壓縮檔損壞、資料庫連不上、SQL 本身匯入失敗
+  if [[ "$sql_file" == *.gz ]] && ! gzip -t "$sql_file" 2>/dev/null; then
+    log_error "$(_t "BACKUP_IMPORT_ERR_GZIP" "$(strip_ctrl_chars "${sql_file##*/}")")"
+  elif backup_db_check "$db_creds" "$siteroot" "$siteuser"; then
+    log_error "$(_t "BACKUP_IMPORT_ERR_SQL")"
+    _site_db_import_show_err "$err_file"
+    backup_db_root_allowed || log_warn "$(_t "BACKUP_IMPORT_HINT_ROOT")"
+  else
+    backup_db_hint "$db_creds"
+  fi
+  rm -f "$err_file"
   return 1
 }
 
@@ -492,6 +507,66 @@ backup_rollback_base() {
   local b
   b="$(config_get_valid BACKUP_DIR)" || return 1
   printf '%s\n' "${b%/}/rollback"
+}
+
+# 備份／還原的暫存目錄清理（計畫 70，25A）
+#   RETURN trap 只在函式正常返回時執行，Ctrl-C、SSH 斷線、kill、set -e 中止時不會，所以另外用 EXIT trap；
+#   INT／TERM／HUP 以對應的結束碼 exit（bash 會等目前的指令結束），再由 EXIT trap 清除。
+#   用法：backup_tmp_guard_begin；把暫存目錄放進 CLP_TMP_GUARD_DIR；返回前 backup_tmp_guard_end
+#   （還原呼叫端原本的 trap；中途結束時也會執行呼叫端原本的 EXIT trap）。不可巢狀使用。
+CLP_TMP_GUARD_DIR=""
+CLP_TMP_GUARD_PREV=""
+CLP_TMP_GUARD_PREV_EXIT=""
+backup_tmp_guard_begin() {
+  local def
+  CLP_TMP_GUARD_DIR=""
+  # 子殼層中 trap -p 仍會列出父殼層（在此沒有生效）的 trap，原樣還原就會在子殼層結束時執行它；
+  # 先做任一個 trap 變更，列表就只剩本殼層實際生效的 trap（主殼層不受影響）
+  trap - RETURN
+  CLP_TMP_GUARD_PREV="$(trap -p EXIT INT TERM HUP)"
+  CLP_TMP_GUARD_PREV_EXIT=""
+  def="$(trap -p EXIT)"
+  if [[ -n "$def" ]]; then
+    eval "set -- ${def}"
+    CLP_TMP_GUARD_PREV_EXIT="${3:-}"
+  fi
+  trap 'backup_tmp_guard_clean; eval "${CLP_TMP_GUARD_PREV_EXIT:-}"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+backup_tmp_guard_clean() {
+  [[ -n "$CLP_TMP_GUARD_DIR" && -d "$CLP_TMP_GUARD_DIR" ]] && { rm -rf "$CLP_TMP_GUARD_DIR" || true; }
+  CLP_TMP_GUARD_DIR=""
+  return 0
+}
+
+backup_tmp_guard_end() {
+  backup_tmp_guard_clean
+  trap - EXIT INT TERM HUP
+  eval "$CLP_TMP_GUARD_PREV"
+  CLP_TMP_GUARD_PREV=""
+  CLP_TMP_GUARD_PREV_EXIT=""
+}
+
+# restore_keep_dir_modes <siteroot> <extracted_root>
+#   archive 封裝只有 wp-content/uploads/<項目> 等成員，沒有網站根目錄、wp-content、uploads 本身，
+#   解壓時由 tar 依 umask 補建，rsync -p 會把那些權限套到網站。這裡改成網站目前的權限
+#   （網站沒有該目錄或是 symlink 時沿用上一層）。呼叫時暫存目錄仍是 root 專屬。
+restore_keep_dir_modes() {
+  local siteroot="$1" dir="$2" out rel i=0
+  local -a modes=()
+  out=$(python3 -I "${CLP_LIB_DIR}/clp_fileops.py" dir-modes "$siteroot" 2>/dev/null) || return 1
+  # 網站根目錄是 symlink 時沒有可沿用的來源，維持原本的行為
+  [[ -n "$out" ]] || return 0
+  mapfile -t modes <<< "$out"
+  for rel in "" /wp-content /uploads; do
+    dir="${dir}${rel}"
+    [[ -d "$dir" && ! -L "$dir" ]] || break
+    chmod "${modes[$i]}" "$dir" || return 1
+    i=$((i + 1))
+  done
 }
 
 # restore_stage_for_user <siteuser> <dir> <open_dir...>
@@ -787,10 +862,14 @@ backup_site() {
   # Local working temp directory
   local tmp_work_dir
   # backup all 在 if 中呼叫 backup_site，set -e 在函式內不會生效：每個會失敗的步驟都要自行檢查
-  if ! tmp_work_dir=$(mktemp -d "/var/tmp/clpBackup_${domain}_XXXXXX"); then
+  backup_tmp_guard_begin
+  trap 'backup_tmp_guard_end; trap - RETURN' RETURN
+  # 直接指定給 CLP_TMP_GUARD_DIR：mktemp 期間收到訊號時，trap 執行前已經記下目錄
+  if ! CLP_TMP_GUARD_DIR=$(mktemp -d "/var/tmp/clpBackup_${domain}_XXXXXX"); then
     log_error "$(_t "BACKUP_ERR_TMP_DIR")"
     return 1
   fi
+  tmp_work_dir="$CLP_TMP_GUARD_DIR"
   chmod 700 "$tmp_work_dir"
 
   log_step "$(_t "BACKUP_SITE_2" "${domain}" "${b_type}" "${b_to}")"
@@ -1750,8 +1829,10 @@ restore_site() {
   # 每次還原使用獨立且不可預測的暫存目錄（mktemp 以 700 建立）。root_dir 放 root 要讀取的檔案
   # （下載的封裝、SQL、備份中的 wp-config.php、rsync 規則），永遠不交給網站使用者
   local restore_cache=""
-  trap '[[ -n "${restore_cache:-}" && -d "${restore_cache:-}" ]] && rm -rf "$restore_cache"; trap - RETURN' RETURN
-  restore_cache=$(mktemp -d "/var/tmp/clpRestore.XXXXXX") || return 1
+  backup_tmp_guard_begin
+  trap 'backup_tmp_guard_end; trap - RETURN' RETURN
+  CLP_TMP_GUARD_DIR=$(mktemp -d "/var/tmp/clpRestore.XXXXXX") || return 1
+  restore_cache="$CLP_TMP_GUARD_DIR"
   local root_dir="${restore_cache}/root"
   (umask 077; mkdir "$root_dir") || return 1
 
@@ -1854,6 +1935,10 @@ restore_site() {
         item_wpcfg[$i]="${root_dir}/wpcfg_${i}.php"
         install -m 600 "${extracted_root}/wp-config.php" "${item_wpcfg[$i]}" || { log_error "$(_t "BACKUP_RESTORE_ERR_PREPARE" "${item_name[$i]}")"; return 1; }
       fi
+    fi
+    # 讀不到網站目前的權限時（例如路徑中間有 symlink）只警告，維持原本的行為，不中止還原
+    if [[ "${item_kind[$i]}" == "archive" ]] && ! restore_keep_dir_modes "$siteroot" "$extracted_root"; then
+      log_warn "$(_t "BACKUP_RESTORE_WARN_DIR_MODES" "$siteroot")"
     fi
     if ! restore_stage_for_user "$siteuser" "$extracted_root" "$restore_cache" "$unpack_dir"; then
       log_error "$(_t "BACKUP_RESTORE_ERR_PREPARE" "${item_name[$i]}")"

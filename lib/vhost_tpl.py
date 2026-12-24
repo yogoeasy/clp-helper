@@ -30,6 +30,10 @@ code/a/b (see diagnose_no_place; '-' = none; line numbers are 1-based lines of t
   markers - - | braces L - | no_https N - | multi_https N L1,L2,.. | no_root L - | multi_root L R1,R2,..
 (unknown - - when the cause cannot be told). lib/nginx_hooks.sh parses it; the English text is for people.
 
+A site on an apex or www. domain has CloudPanel's www redirect block in front of the official template
+(see split_redirect): status, diff and build compare and replace only what follows it, and keep the block
+as it is. An edited redirect block is not recognised, so the whole template counts as customised.
+
 Comparison ignores CR/LF differences, trailing whitespace, trailing blank lines and the clp hook lines,
 and treats every "server_name ...;" line as {{server_name}}. The template that is written is the official
 text itself (plus the hook lines when the site had them).
@@ -62,6 +66,14 @@ ROOT_LINE_RE = re.compile(r'^\s*(\{\{root\}\}|root\s+[^;{}]+;\s*(#.*)?)\s*$')
 # 與 lib/httpauth_vhost.py 的 https_server_span 相同的轉址判斷（對遮罩後的區塊頂層文字比對）
 REDIRECT_RETURN_RE = re.compile(r'(?:^|;)\s*return\s+(?:30[1278]\b|https?://)', re.MULTILINE)
 INCLUDE_RE = re.compile(r'(?:^|;)\s*include\s', re.MULTILINE)
+
+# CloudPanel's two www redirect templates (resources/nginx/vhost_template/redirect and redirect-http3):
+# the listen part; the rest of the block is the same in both
+REDIRECT_HEADS = (
+    ('listen 80;', 'listen [::]:80;', 'listen 443 ssl http2;', 'listen [::]:443 ssl http2;'),
+    ('listen 80;', 'listen [::]:80;', 'listen 443 quic;', 'listen 443 ssl;', 'listen [::]:443 quic;',
+     'listen [::]:443 ssl;', 'http2 on;', 'http3 off;'),
+)
 
 
 def fail(msg, code=1):
@@ -133,11 +145,30 @@ def load_archive(state):
     return arch
 
 
+def split_redirect(text, domain):
+    """(redirect block, rest) of a template without hook lines. CloudPanel puts its www redirect template in
+    front of the official one when it creates a site (example.com redirects www.example.com, and the other
+    way round). Only an unchanged block, line for line, at the very top is split off (with the blank lines
+    after it); otherwise ('', text). Both parts are the original text, line endings included."""
+    other = domain[4:] if domain.startswith('www.') else 'www.' + domain
+    tail = ('{{ssl_certificate_key}}', '{{ssl_certificate}}', 'server_name %s;' % other,
+            'return 301 https://%s$request_uri;' % domain, '}')
+    lines = text.splitlines(True)
+    for head in REDIRECT_HEADS:
+        want = ('server {',) + head + tail
+        if tuple(l.strip() for l in lines[:len(want)]) == want:
+            n = len(want)
+            while n < len(lines) and not lines[n].strip():
+                n += 1
+            return ''.join(lines[:n]), ''.join(lines[n:])
+    return '', text
+
+
 def classify(site, templates, archive):
     """(status, template name, changed lines against the current official template)"""
     if str(site.get('type', '')).lower() != 'php':
         return 'skip', '-', 0
-    norm = normalize(site.get('template', ''))
+    norm = normalize(split_redirect(strip_hooks(site.get('template', '')), site.get('domain', ''))[1])
     current = {name: normalize(t) for name, t in templates.items()}
     # 'WordPress' first: WooCommerce and WordPress are almost identical
     names = sorted(current, key=lambda n: (n != 'WordPress', n))
@@ -377,8 +408,9 @@ def add_hooks(text, domain):
 
 def build(site, official):
     """The official template with {{server_name}} replaced by the site's own server_name lines
-    (and the clp hook lines when the site has them)"""
-    text = build_plain(site, official)
+    (behind the site's www redirect block, and with the clp hook lines, when the site has them)"""
+    redirect, rest = split_redirect(strip_hooks(site.get('template', '')), site.get('domain', ''))
+    text = redirect + build_plain(dict(site, template=rest), official)
     if hooks_state(site.get('template', '')) != 'none':
         hooked = add_hooks(text, site['domain'])
         if hooked is None:

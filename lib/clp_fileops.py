@@ -5,6 +5,7 @@ Provides atomic, symlink-resistant file operations and permissions preservation
 for files residing in user home directories and system paths.
 """
 
+import errno
 import io
 import sys
 import os
@@ -546,6 +547,50 @@ def htpasswd_del(file_path, username, user=None):
     )
 
 
+def site_dir_modes(siteroot):
+    """
+    Returns the permission bits (0777) of <siteroot>, <siteroot>/wp-content and
+    <siteroot>/wp-content/uploads, read through fds with O_NOFOLLOW. A directory that is missing,
+    a symlink or not a directory takes its parent's mode. Returns [] when siteroot itself is a
+    symlink (there is no parent to fall back to).
+    """
+    siteroot = os.path.abspath(siteroot)
+    if os.path.islink(siteroot):
+        return []
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    user, home_path = home_split(siteroot)
+    if user:
+        base_home = os.path.realpath(os.environ.get("CLP_HOME_DIR", "/home")).rstrip("/")
+        fd, open_fds = open_dir_tree_nofollow(f"{base_home}/{user}", home_path)
+    else:
+        fd = os.open(siteroot, flags)
+        open_fds = [fd]
+    try:
+        modes = [stat.S_IMODE(os.fstat(fd).st_mode) & 0o777]
+        for name in ("wp-content", "uploads"):
+            if fd is not None:
+                # 直接以 O_NOFOLLOW 開啟（不先 stat，網站使用者無法在兩者之間換掉它）；
+                # 不存在、不是目錄或是 symlink 時沿用上一層
+                try:
+                    fd = os.open(name, flags, dir_fd=fd)
+                except OSError as e:
+                    if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EMLINK):
+                        raise
+                    fd = None
+                else:
+                    open_fds.append(fd)
+                    modes.append(stat.S_IMODE(os.fstat(fd).st_mode) & 0o777)
+                    continue
+            modes.append(modes[-1])
+        return modes
+    finally:
+        for d_fd in reversed(open_fds):
+            try:
+                os.close(d_fd)
+            except OSError:
+                pass
+
+
 class CrossDeviceError(Exception):
     pass
 
@@ -646,6 +691,10 @@ def main():
     p_sync.add_argument("source", help="Backup wp-config.php or SQL dump path")
     p_sync.add_argument("--user", help="Require path inside /home/<user>/", default=None)
 
+    # Subcommand: dir-modes
+    p_modes = subparsers.add_parser("dir-modes", help="Print the modes of a site root, wp-content and uploads")
+    p_modes.add_argument("siteroot", help="Site root directory")
+
     # Subcommand: move-into-site
     p_move = subparsers.add_parser("move-into-site", help="Rename a staged directory into a site path (same file system)")
     p_move.add_argument("stage_dir", help="Root-owned staging directory (mode 700)")
@@ -688,6 +737,9 @@ def main():
                 args.username,
                 user=target_user
             )
+        elif args.subcommand == "dir-modes":
+            for m in site_dir_modes(args.siteroot):
+                print("%03o" % m)
         elif args.subcommand == "move-into-site":
             try:
                 move_into_site(args.stage_dir, args.stage_name, args.target, args.user)
