@@ -357,8 +357,12 @@ install_cloudpanel_core() {
 
   # 基礎下載與憑證套件
   log_info "$(_t "SERVER_INSTALL_INFO_APT_DEPS")"
-  apt-get -o DPkg::Lock::Timeout=60 update -y
-  apt-get -o DPkg::Lock::Timeout=60 install -y curl wget sudo ca-certificates gnupg
+  # 第三方套件庫壞掉時 update 會失敗，不應該擋住安裝；install 失敗才中止
+  apt-get -o DPkg::Lock::Timeout=60 update -y || true
+  if ! apt-get -o DPkg::Lock::Timeout=60 install -y curl wget sudo ca-certificates gnupg; then
+    log_error "$(_t "SERVER_ERR_APT_INSTALL_FAILED")"
+    return 1
+  fi
 
   local checksum="${CUSTOM_CLP_CHECKSUM:-}"
 
@@ -923,7 +927,63 @@ ${settings}
   return 0
 }
 
+# f2b_repair_sshd_backend <jail.local>：只修正 clp 自己寫的 [sshd] 組合
+# （logpath = %(sshd_log)s 且 backend = %(default_backend)s）改讀 systemd journal；其他自訂設定不動。
+# 回傳 0 = 已修正，1 = 不需要修正，2 = 寫入失敗
+f2b_repair_sshd_backend() {
+  local jail="$1" tmp rc=0
+  tmp=$(mktemp "/etc/fail2ban/.jail.local.XXXXXX") || return 2
+  awk -v jm="journalmatch = ${F2B_SSHD_JOURNALMATCH}" '
+    function key(line,   k) { k = line; sub(/[ \t]*=.*$/, "", k); return k }
+    function val(line,   v) { v = line; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]+$/, "", v); return v }
+    # 讀兩次：第一次判斷 [sshd] 是不是 clp 寫的組合，第二次輸出
+    FNR == 1 { sec = "" }
+    /^[ \t]*\[[^]]*\]/ { sec = $0; sub(/^[ \t]*\[/, "", sec); sub(/\].*$/, "", sec) }
+    NR == FNR {
+      if (sec == "sshd" && $0 ~ /^[a-z]+[ \t]*=/) {
+        if (key($0) == "logpath" && val($0) == "%(sshd_log)s") lp = 1
+        if (key($0) == "backend" && val($0) == "%(default_backend)s") be = 1
+        if (key($0) == "journalmatch") hasjm = 1
+      }
+      next
+    }
+    lp && be && sec == "sshd" && $0 ~ /^backend[ \t]*=/ && val($0) == "%(default_backend)s" {
+      print "backend = systemd"
+      if (!hasjm) print jm
+      next
+    }
+    { print }
+    END { if (!(lp && be)) exit 3 }
+  ' "$jail" "$jail" > "$tmp" || rc=$?
+  if [[ "$rc" -eq 3 ]]; then rm -f "$tmp"; return 1; fi
+  if [[ "$rc" -ne 0 ]]; then rm -f "$tmp"; return 2; fi
+  backup_file "$jail"
+  if ! atomic_replace "$tmp" "$jail"; then rm -f "$tmp"; return 2; fi
+  rm -f "$tmp"
+  return 0
+}
+
+# f2b_restart_verified：重啟後確認 fail2ban 仍在執行。
+# 設定有錯時 systemctl restart 仍回傳成功，服務要過一下才停止，所以連續兩次有回應才算成功（最多 15 秒）
+f2b_restart_verified() {
+  systemctl restart fail2ban 2>/dev/null || return 1
+  local i ok=0
+  for ((i = 0; i < 15; i = i + 1)); do
+    sleep 1
+    if systemctl is-active --quiet fail2ban 2>/dev/null && fail2ban-client ping >/dev/null 2>&1; then
+      ok=$((ok + 1))
+      if [[ "$ok" -ge 2 ]]; then return 0; fi
+    else
+      ok=0
+      if systemctl is-failed --quiet fail2ban 2>/dev/null; then return 1; fi
+    fi
+  done
+  return 1
+}
+
 # Module 5: Fail2ban
+# OpenSSH 9.8 起登入失敗由 sshd-session 記錄
+F2B_SSHD_JOURNALMATCH="_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session"
 setup_fail2ban() {
   local dry_run="${1:-false}"
   log_step "$(_t "SERVER_F2B_STEP")"
@@ -932,12 +992,25 @@ setup_fail2ban() {
     return 0
   fi
 
-  apt-get -o DPkg::Lock::Timeout=60 install -y fail2ban
+  if ! apt-get -o DPkg::Lock::Timeout=60 install -y fail2ban; then
+    log_error "$(_t "SERVER_ERR_APT_INSTALL_FAILED")"
+    return 1
+  fi
   local active_ssh_port
   active_ssh_port=$(sshd_cmd -T 2>/dev/null | grep -i '^port[[:space:]]' | head -n1 | awk '{print $2}' || true)
   [[ -z "$active_ssh_port" ]] && active_ssh_port="ssh"
 
-  local jail_local="/etc/fail2ban/jail.local"
+  # 沒有 rsyslog 的系統（例如 Debian 12、13）沒有 auth.log，fail2ban 會因為找不到紀錄檔而停止，改讀 systemd journal
+  local jail_local="/etc/fail2ban/jail.local" f2b_journal=false
+  if [[ ! -e /var/log/auth.log ]]; then
+    f2b_journal=true
+    log_info "$(_t "SERVER_F2B_INFO_JOURNAL")"
+    if ! apt-get -o DPkg::Lock::Timeout=60 install -y python3-systemd; then
+      log_error "$(_t "SERVER_ERR_APT_INSTALL_FAILED")"
+      return 1
+    fi
+  fi
+
   if [[ ! -f "$jail_local" ]]; then
     log_info "$(_t "SERVER_F2B_INFO_CONFIGURING")"
     # UFW 未啟用時 banaction=ufw 不會有效封鎖，改用 iptables
@@ -946,6 +1019,12 @@ setup_fail2ban() {
     if command -v ufw >/dev/null 2>&1; then
       f2b_ufw_out=$(LC_ALL=C ufw status 2>/dev/null || true)
       grep -q "Status: active" <<< "$f2b_ufw_out" && f2b_banaction="ufw"
+    fi
+    local f2b_source="logpath = %(sshd_log)s
+backend = %(default_backend)s"
+    if [[ "$f2b_journal" == "true" ]]; then
+      f2b_source="backend = systemd
+journalmatch = ${F2B_SSHD_JOURNALMATCH}"
     fi
     cat <<EOF > "$jail_local"
 [DEFAULT]
@@ -957,8 +1036,7 @@ banaction = ${f2b_banaction}
 [sshd]
 enabled = true
 port    = ${active_ssh_port}
-logpath = %(sshd_log)s
-backend = %(default_backend)s
+${f2b_source}
 EOF
   else
     if grep -q '^\[sshd\]' "$jail_local" 2>/dev/null; then
@@ -968,10 +1046,18 @@ EOF
         sed -i "/^\[sshd\]/a port    = ${active_ssh_port}" "$jail_local"
       fi
     fi
+    if [[ "$f2b_journal" == "true" ]]; then
+      local repair_rc=0
+      f2b_repair_sshd_backend "$jail_local" || repair_rc=$?
+      case "$repair_rc" in
+        0) log_info "$(_t "SERVER_F2B_INFO_REPAIRED")" ;;
+        2) log_error "$(_t "SERVER_F2B_ERR_WRITE" "$jail_local")"; return 1 ;;
+      esac
+    fi
   fi
 
   systemctl enable fail2ban 2>/dev/null || true
-  if ! systemctl restart fail2ban 2>/dev/null; then
+  if ! f2b_restart_verified; then
     log_error "$(_t "SERVER_F2B_ERR_RESTART")"
     return 1
   fi
@@ -1116,7 +1202,10 @@ setup_unattended_upgrades() {
     return 0
   fi
 
-  apt-get -o DPkg::Lock::Timeout=60 install -y unattended-upgrades
+  if ! apt-get -o DPkg::Lock::Timeout=60 install -y unattended-upgrades; then
+    log_error "$(_t "SERVER_ERR_APT_INSTALL_FAILED")"
+    return 1
+  fi
   if command -v debconf-set-selections >/dev/null 2>&1; then
     debconf-set-selections <<< "unattended-upgrades unattended-upgrades/enable_auto_updates boolean true" 2>/dev/null || \
     ( echo "unattended-upgrades unattended-upgrades/enable_auto_updates boolean true" | debconf-set-selections 2>/dev/null ) || true
@@ -1295,7 +1384,10 @@ setup_smtp() {
   fi
 
   export DEBIAN_FRONTEND=noninteractive
-  apt-get -o DPkg::Lock::Timeout=60 install -y mailutils libsasl2-modules postfix
+  if ! apt-get -o DPkg::Lock::Timeout=60 install -y mailutils libsasl2-modules postfix; then
+    log_error "$(_t "SERVER_ERR_APT_INSTALL_FAILED")"
+    return 1
+  fi
 
   # 若未傳入參數且為互動環境，提示使用者輸入
   if [[ -z "$relay_host" && -t 0 && "${CLP_AUTO_YES:-false}" != "true" ]]; then
@@ -1565,8 +1657,11 @@ for x in matched:
       24.04|12*)
         engines=("MYSQL_8.4" "MYSQL_8.0" "MARIADB_12.3" "MARIADB_11.4" "MARIADB_10.11")
         ;;
-      26.04|13*)
+      26.04)
         engines=("MYSQL_8.4" "MARIADB_12.3" "MARIADB_11.8")
+        ;;
+      13*)
+        engines=("MYSQL_8.4" "MYSQL_8.0" "MARIADB_12.3" "MARIADB_11.8")
         ;;
       *)
         engines=("MYSQL_8.4" "MARIADB_11.4" "MARIADB_10.11" "MARIADB_12.3" "MYSQL_8.0" "MARIADB_11.8" "MARIADB_10.6")

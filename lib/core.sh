@@ -541,31 +541,35 @@ check_wpcli() {
   fi
 
   log_warn "$(_t "CORE_WARN_WPCLI_NOT_FOUND")"
-  if [[ ! -t 0 ]]; then
-    log_warn "$(_t "CORE_WARN_NON_INTERACTIVE_WPCLI")"
-    return 1
-  fi
-
-  read -p "$(_t "CORE_PROMPT_INSTALL_WPCLI")" install_wp
-  if [[ "$install_wp" =~ ^[Yy]$ ]]; then
-    log_info "$(_t "CORE_INFO_DOWNLOADING_WPCLI")"
-    local wpcli_tmp
-    wpcli_tmp=$(mktemp /tmp/wp-cli.XXXXXX)
-    # -f：HTTP 錯誤時失敗（不把錯誤頁面當成 wp-cli 安裝）；並確認下載的是可執行的 phar
-    if curl -fsSL --connect-timeout 15 --max-time 300 -o "$wpcli_tmp" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar \
-       && php "$wpcli_tmp" --info --allow-root >/dev/null 2>&1; then
-      # mktemp 建立的檔案是 600：改成 755，網站使用者（sudo -u）才能執行
-      chmod 755 "$wpcli_tmp"
-      mv "$wpcli_tmp" /usr/local/bin/wp
-      log_success "$(_t "CORE_SUCCESS_WPCLI_INSTALLED" "$(/usr/local/bin/wp --version --allow-root 2>/dev/null || _t "CORE_TXT_INSTALLED")")"
-      return 0
-    else
-      rm -f "$wpcli_tmp"
-      log_error "$(_t "CORE_ERR_WPCLI_DOWNLOAD_FAILED")"
+  # -y 時直接安裝；沒有 -y 時需要終端機詢問
+  if ! clp_auto_yes; then
+    if [[ ! -t 0 ]]; then
+      log_warn "$(_t "CORE_WARN_NON_INTERACTIVE_WPCLI")"
       return 1
     fi
+    local install_wp=""
+    # 讀到 EOF（Ctrl-D）視為取消
+    read -p "$(_t "CORE_PROMPT_INSTALL_WPCLI")" install_wp || { echo ""; install_wp=""; }
+    if [[ ! "$install_wp" =~ ^[Yy]$ ]]; then
+      log_warn "$(_t "CORE_WARN_SKIP_WPCLI")"
+      return 1
+    fi
+  fi
+
+  log_info "$(_t "CORE_INFO_DOWNLOADING_WPCLI")"
+  local wpcli_tmp
+  wpcli_tmp=$(mktemp /tmp/wp-cli.XXXXXX)
+  # -f：HTTP 錯誤時失敗（不把錯誤頁面當成 wp-cli 安裝）；並確認下載的是可執行的 phar
+  if curl -fsSL --connect-timeout 15 --max-time 300 -o "$wpcli_tmp" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar \
+     && php "$wpcli_tmp" --info --allow-root >/dev/null 2>&1; then
+    # mktemp 建立的檔案是 600：改成 755，網站使用者（sudo -u）才能執行
+    chmod 755 "$wpcli_tmp"
+    mv "$wpcli_tmp" /usr/local/bin/wp
+    log_success "$(_t "CORE_SUCCESS_WPCLI_INSTALLED" "$(/usr/local/bin/wp --version --allow-root 2>/dev/null || _t "CORE_TXT_INSTALLED")")"
+    return 0
   else
-    log_warn "$(_t "CORE_WARN_SKIP_WPCLI")"
+    rm -f "$wpcli_tmp"
+    log_error "$(_t "CORE_ERR_WPCLI_DOWNLOAD_FAILED")"
     return 1
   fi
 }
@@ -576,25 +580,29 @@ check_rclone() {
   fi
 
   log_warn "$(_t "CORE_WARN_RCLONE_NOT_FOUND")"
-  if [[ ! -t 0 ]]; then
-    log_warn "$(_t "CORE_WARN_NON_INTERACTIVE_RCLONE")"
-    return 1
-  fi
-
-  read -p "$(_t "CORE_PROMPT_INSTALL_RCLONE")" install_rc
-  if [[ "$install_rc" =~ ^[Yy]$ ]]; then
-    log_info "$(_t "CORE_INFO_INSTALLING_RCLONE")"
-    # 下載失敗時往下由 command -v 判斷並顯示錯誤（不讓 set -e 直接中止）
-    curl -fsSL --connect-timeout 15 --max-time 120 https://rclone.org/install.sh | bash || true
-    if command -v rclone >/dev/null 2>&1; then
-      log_success "$(_t "CORE_SUCCESS_RCLONE_INSTALLED")"
-      return 0
-    else
-      log_error "$(_t "CORE_ERR_RCLONE_FAILED")"
+  # -y 時直接安裝；沒有 -y 時需要終端機詢問
+  if ! clp_auto_yes; then
+    if [[ ! -t 0 ]]; then
+      log_warn "$(_t "CORE_WARN_NON_INTERACTIVE_RCLONE")"
       return 1
     fi
+    local install_rc=""
+    # 讀到 EOF（Ctrl-D）視為取消
+    read -p "$(_t "CORE_PROMPT_INSTALL_RCLONE")" install_rc || { echo ""; install_rc=""; }
+    if [[ ! "$install_rc" =~ ^[Yy]$ ]]; then
+      log_warn "$(_t "CORE_WARN_SKIP_RCLONE")"
+      return 1
+    fi
+  fi
+
+  log_info "$(_t "CORE_INFO_INSTALLING_RCLONE")"
+  # 下載失敗時往下由 command -v 判斷並顯示錯誤（不讓 set -e 直接中止）
+  curl -fsSL --connect-timeout 15 --max-time 120 https://rclone.org/install.sh | bash || true
+  if command -v rclone >/dev/null 2>&1; then
+    log_success "$(_t "CORE_SUCCESS_RCLONE_INSTALLED")"
+    return 0
   else
-    log_warn "$(_t "CORE_WARN_SKIP_RCLONE")"
+    log_error "$(_t "CORE_ERR_RCLONE_FAILED")"
     return 1
   fi
 }
