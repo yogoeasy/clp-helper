@@ -134,7 +134,7 @@ The installer will automatically:
 - Create the command link `/usr/local/bin/clp`, so `clp` can be run from any directory.
 - Set file ownership and permissions, and create the `/var/log/clp` log directory.
 
-**Updating**: run any of the installation methods again. Your settings (`/etc/clp/*.local`), backups (`/root/clpBackup/`) and site data are not affected; settings left by an older version are migrated (see [Global Configuration Management](#7-global-configuration-management-clp-config)).
+**Updating**: run any of the installation methods again. Your settings (`/etc/clp/*.local`), backups (`/root/clpBackup/`) and site data are not affected; settings left by an older version are migrated (see [Global Configuration Management](#7-global-configuration-management-clp-config)). See the [Changelog](CHANGELOG.md) for what changed and what to do after updating.
 
 ### 2. Verify Installation
 
@@ -146,7 +146,7 @@ Check version information:
 clp -v
 ```
 
-Output example:`CLP Helper v1.6.2 (build 2026-12-25 14:06:41)`
+Output example:`CLP Helper v1.6.2 (build 2026-12-25 14:35:59)`
 
 Display global help menu:
 
@@ -1628,6 +1628,8 @@ clp-helper/
 ├── get.sh                   # One-line bootstrap installer (downloads from GitHub, then runs install.sh)
 ├── install.sh               # One-click global installer and uninstaller
 ├── LICENSE                  # MIT open source license
+├── CHANGELOG.md             # Changes in each version (English)
+├── CHANGELOG.zh-TW.md       # Changes in each version (Traditional Chinese)
 ├── README.md                # Documentation & manual (English)
 ├── README.zh-TW.md          # Documentation & manual (Traditional Chinese)
 ├── lib/                     # Core module libraries

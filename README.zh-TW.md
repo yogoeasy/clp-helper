@@ -132,7 +132,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 - 建立指令連結 `/usr/local/bin/clp`，之後在任何目錄都可以直接執行 `clp`。
 - 設定檔案的擁有者與權限，並建立 `/var/log/clp` 日誌目錄。
 
-**更新到最新版**：重新執行上面任一種安裝方式即可。你的設定（`/etc/clp/*.local`）、備份（`/root/clpBackup/`）與網站資料都不會受到影響；舊版留下的設定會自動遷移（見[全域設定管理模組](#7-全域設定管理模組-clp-config)）。
+**更新到最新版**：重新執行上面任一種安裝方式即可。你的設定（`/etc/clp/*.local`）、備份（`/root/clpBackup/`）與網站資料都不會受到影響；舊版留下的設定會自動遷移（見[全域設定管理模組](#7-全域設定管理模組-clp-config)）。各版本的變更和更新後要做的事，請看[更新紀錄](CHANGELOG.zh-TW.md)。
 
 ### 2. 驗證安裝
 
@@ -144,7 +144,7 @@ git clone https://github.com/yogoeasy/clp-helper.git && sudo bash clp-helper/ins
 clp -v
 ```
 
-輸出範例：`CLP Helper v1.6.2 (建置時間 2026-12-25 14:06:41)`
+輸出範例：`CLP Helper v1.6.2 (建置時間 2026-12-25 14:35:59)`
 
 查看全域功能說明選單：
 
@@ -1640,6 +1640,8 @@ clp-helper/
 ├── get.sh                   # 一行安裝用的引導腳本（從 GitHub 下載後執行 install.sh）
 ├── install.sh               # 一鍵全域安裝與解除安裝程式
 ├── LICENSE                  # MIT 開源授權條款
+├── CHANGELOG.md             # 各版本的更新紀錄 (English)
+├── CHANGELOG.zh-TW.md       # 各版本的更新紀錄 (繁體中文)
 ├── README.md                # 專案說明與操作手冊 (English)
 ├── README.zh-TW.md          # 專案說明與操作手冊 (繁體中文)
 ├── lib/                     # 核心模組函式庫
